@@ -1,6 +1,9 @@
 from fastapi import APIRouter, Depends
 from auth import verify_token
-from wp_db_handler import DBHandler
+from sqlalchemy import func, select
+
+from database import fetch_all
+from database.models import WpFormEntries
 from woocommerce_manager import WoocommerceManager
 from whatsapp_client import WhatsAppClient
 from voicemail_manager import VoicemailManager
@@ -16,24 +19,23 @@ async def get_updates(user=Depends(verify_token)):
     Get all updates for WhatsApp, repeats, contact forms and enquiries.
     """
     
-    db_handler = user.db_handler
+    db_session = user.db_session
     # Get latest shop orders
-    wc_manager = WoocommerceManager(db_handler)
+    wc_manager = WoocommerceManager(db_session)
     orders_out = wc_manager.get_orders()
     # Get latest whatsapp messages
-    whatsapp_client = WhatsAppClient(db_handler)
+    whatsapp_client = WhatsAppClient(db_session)
     number_of_unread_whatsapps = whatsapp_client.get_unread_conversations()
 
-    voicemail_manager = VoicemailManager(db_handler)
+    voicemail_manager = VoicemailManager(db_session)
     number_of_unread_voicemails = voicemail_manager.get_total_unread_voicemails()
     
-    sql = """
-            SELECT `form_name`, COUNT(`id`) AS `unread_entries`
-            FROM wp_form_entries
-            WHERE `viewed`=0
-            GROUP BY `form_name`;
-          """
-    unread_forms = db_handler.fetchall(sql)
+    stmt = (
+        select(WpFormEntries.form_name, func.count(WpFormEntries.id).label("unread_entries"))
+        .where(WpFormEntries.viewed == 0)
+        .group_by(WpFormEntries.form_name)
+    )
+    unread_forms = fetch_all(db_session, stmt)
     repeats = next((_form_count["unread_entries"] for _form_count in unread_forms if _form_count["form_name"] == "repeat-prescription-sign-up"), 0)
     contact_forms = next((_form_count["unread_entries"] for _form_count in unread_forms if _form_count["form_name"] == "contact-form"), 0)
     

@@ -2,6 +2,11 @@ from pydantic_settings import BaseSettings
 import json
 import traceback
 from pywebpush import webpush
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from database import fetch_all
+from database.models import DashboardSites, DashboardSubscriptions, DashboardUsers
 
 
 class WebpushSettings(BaseSettings):
@@ -17,21 +22,20 @@ class WebpushSettings(BaseSettings):
 
 class WebpushClient:
 
-    def __init__(self, db_handler):
-        self._db_handler = db_handler
+    def __init__(self, db_session: Session):
+        self._db_session = db_session
         self._settings = WebpushSettings()
 
     def send_push(self, title, body, uri, sites=[]):
 
-        all_subs = self._db_handler.fetchall(
-                """
-                SELECT sub.endpoint, sub.p256dh, sub.auth 
-                FROM dashboard_sites sites
-                inner join dashboard_users users on sites.id = users.site_id
-                inner join dashboard_subscriptions sub on users.sub=sub.sub
-                where sites.name in ({})
-                """.format(",".join(["'{}'".format(site_name) for site_name in ["all"] + sites]))
-            )
+        stmt = (
+            select(DashboardSubscriptions.endpoint, DashboardSubscriptions.p256dh, DashboardSubscriptions.auth)
+            .select_from(DashboardSites)
+            .join(DashboardUsers, DashboardSites.id == DashboardUsers.site_id)
+            .join(DashboardSubscriptions, DashboardUsers.sub == DashboardSubscriptions.sub)
+            .where(DashboardSites.name.in_(["all", *sites]))
+        )
+        all_subs = fetch_all(self._db_session, stmt)
 
 
         for sub in all_subs:

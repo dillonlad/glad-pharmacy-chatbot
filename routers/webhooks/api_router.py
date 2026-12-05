@@ -4,7 +4,9 @@ import pytz
 
 from auth import CognitoClient, verify_api_key
 from calendar_manager import CalendarManager
-from wp_db_handler import DBHandler
+from sqlalchemy.orm import Session
+
+from database import SessionLocal
 from whatsapp_client import WhatsAppClient
 from sqs_client import SQSClient
 from voicemail_manager import VoicemailManager
@@ -19,12 +21,12 @@ async def process_queue(background_tasks: BackgroundTasks):
     Ingest items in SQS Queue.
     """
 
-    db_handler = DBHandler()
-    db_handler.start_session()
+    # Lives for the background tasks below; each closes it when done.
+    db_session = SessionLocal()
 
-    whatsapp_client = WhatsAppClient(db_handler)
+    whatsapp_client = WhatsAppClient(db_session)
     sqs_client = SQSClient(whatsapp_client)
-    voicemail_manager = VoicemailManager(db_handler)
+    voicemail_manager = VoicemailManager(db_session)
     background_tasks.add_task(
         sqs_client.process_queue
     )
@@ -37,7 +39,7 @@ async def process_queue(background_tasks: BackgroundTasks):
     }
 
 @router.get("/get-all-events")
-async def get_all_events(year: int = None, month: int = None, db_handler: DBHandler = Depends(verify_api_key)):
+async def get_all_events(year: int = None, month: int = None, db_session: Session = Depends(verify_api_key)):
     """
     Get all of the events needed to generate a report for the last month.
     """
@@ -56,13 +58,13 @@ async def get_all_events(year: int = None, month: int = None, db_handler: DBHand
         report_year = yesterday_dt.year
         report_month = yesterday_dt.month
 
-    calendar_manager = CalendarManager(db_handler)
+    calendar_manager = CalendarManager(db_session)
     cognito_client = CognitoClient()
 
     return calendar_manager.report_generator(cognito_client, report_year, report_month)
 
 @router.get("/get-all-events-year")
-async def get_all_events_year(year: int = None, month: int = None, db_handler: DBHandler = Depends(verify_api_key)):
+async def get_all_events_year(year: int = None, month: int = None, db_session: Session = Depends(verify_api_key)):
     """
     Get all of the events needed to generate a report for the last month.
     """
@@ -81,7 +83,7 @@ async def get_all_events_year(year: int = None, month: int = None, db_handler: D
         report_year = yesterday_dt.year
         report_month = yesterday_dt.month
 
-    calendar_manager = CalendarManager(db_handler)
+    calendar_manager = CalendarManager(db_session)
     cognito_client = CognitoClient()
 
     return calendar_manager.report_generator_year(cognito_client, report_year, report_month, report_year, 4)
@@ -125,9 +127,7 @@ async def s3_extract(object_key:str):
 
 
 
-    db_handler = DBHandler()
-    db_handler.start_session()
-    voicemail_manager = VoicemailManager(db_handler)
-    voicemail_manager.scan_voicemails()
-    db_handler.end_session()
+    with SessionLocal() as db_session:
+        voicemail_manager = VoicemailManager(db_session)
+        voicemail_manager.scan_voicemails()
     return {"succes": True}

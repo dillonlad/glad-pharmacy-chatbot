@@ -1,6 +1,11 @@
 from enum import Enum
 from datetime import datetime
 import pytz
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from database import fetch_all
+from database.models import Calendar, EventTypes
 
 
 class EditableAttribute(Enum):
@@ -14,13 +19,13 @@ class CognitoUser:
     Holder class for authorizations.
     """
     
-    def __init__(self, sub, email, name, is_admin, groups, db_handler, cognito_client):
+    def __init__(self, sub, email, name, is_admin, groups, db_session: Session, cognito_client):
         self.sub = sub
         self.email = email
         self.name = name
-        self.is_admin = is_admin   
+        self.is_admin = is_admin
         self.groups = groups
-        self.db_handler = db_handler
+        self.db_session = db_session
         self.cognito_client = cognito_client
 
     def get_users_manager(self):
@@ -64,26 +69,13 @@ class CognitoUser:
         calendar_results = []
         if add_calendar is True:
             # Annual leave year starts from April.
-            sql = """
-                    select calendar.user_sub, event_types.name, sum(calendar.days) as `days`
-                    from calendar
-                    inner join event_types on calendar.event_type_id = event_types.id
-                    where calendar.status='Approved'
-                    and calendar.start >= '%s'
-                    group by calendar.user_sub, event_types.name
-                  """ % (recent_april_utc,)
-            
-            calendar_results = self.db_handler.fetchall(sql)
-
-            month_sql = """
-                    select calendar.user_sub, event_types.name, sum(calendar.days) as `days`
-                    from calendar
-                    inner join event_types on calendar.event_type_id = event_types.id
-                    where calendar.status='Approved'
-                    and calendar.end >= '%s'
-                    group by calendar.user_sub, event_types.name
-                  """ % (recent_month_utc,)
-            print(month_sql)
+            stmt = (
+                select(Calendar.user_sub, EventTypes.name, func.sum(Calendar.days).label("days"))
+                .join(EventTypes, Calendar.event_type_id == EventTypes.id)
+                .where(Calendar.status == "Approved", Calendar.start >= recent_april_utc.replace(tzinfo=None))
+                .group_by(Calendar.user_sub, EventTypes.name)
+            )
+            calendar_results = fetch_all(self.db_session, stmt)
 
         added_user_subs = []
         for group in self.groups:

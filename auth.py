@@ -8,7 +8,9 @@ from jwt.algorithms import RSAAlgorithm
 import boto3
 
 from cognito_user import CognitoUser
-from wp_db_handler import DBHandler
+from sqlalchemy.orm import Session
+
+from database import get_db
 
 # Cognito Configuration
 class CognitoSettings(BaseSettings):
@@ -100,7 +102,7 @@ class CognitoClient:
     
 def verify_api_key(
         _api_key: str = Depends(header_scheme),
-        db_handler: DBHandler = Depends(DBHandler.get_session),
+        db_session: Session = Depends(get_db),
 ):
     
     env_settings = CognitoSettings()
@@ -109,12 +111,12 @@ def verify_api_key(
     if _api_key != env_key:
         raise HTTPException(status_code=403, detail="Incorrect access code.")
     
-    return db_handler
+    return db_session
 
 # Function to Verify JWT Token
 def verify_token(
         token: str = Security(security), 
-        db_handler: DBHandler = Depends(DBHandler.get_session),
+        db_session: Session = Depends(get_db),
     ):
 
     cognito_client = CognitoClient()
@@ -153,7 +155,7 @@ def verify_token(
             else:
                 user_group_names.append(group["GroupName"])
 
-        return CognitoUser(sub, user_email, user_name, is_admin, user_group_names, db_handler, cognito_client)
+        return CognitoUser(sub, user_email, user_name, is_admin, user_group_names, db_session, cognito_client)
 
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token expired")

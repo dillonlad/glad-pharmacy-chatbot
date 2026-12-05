@@ -4,7 +4,11 @@ from auth import CognitoClient, verify_token
 from calendar_manager import CalendarManager
 from routers.staff.clock.data_structures import Leave, LeaveOut, LeaveDecision, NotesIn
 from ses_client import SESClient, SESTemplates
-from wp_db_handler import DBHandler
+from sqlalchemy import DateTime, insert, literal, or_, select, update
+from sqlalchemy.orm import Session
+
+from database import fetch_one
+from database.models import Calendar, EventTypes
 import math
 import pytz
 
@@ -19,12 +23,14 @@ async def book_leave(
     user=Depends(verify_token),
 ):
     
-    db_handler: DBHandler = user.db_handler
+    db_session: Session = user.db_session
     if user_sub is None:
         user_sub = user.sub
     
-    event_type_sql = "SELECT id, name, description from event_types where name = '%s'" % (params.type,)
-    event_type = db_handler.fetchone(event_type_sql)
+    event_type = fetch_one(
+        db_session,
+        select(EventTypes.id, EventTypes.name, EventTypes.description).where(EventTypes.name == params.type),
+    )
     if event_type is None:
         raise HTTPException(status_code=404, detail="No event type found.")
     
@@ -35,10 +41,11 @@ async def book_leave(
     days_taken = math.ceil(number_of_days * 2) / 2
     days_taken = float(date_diff.days) + days_taken
     
-    start = params.start.strftime("%y-%m-%d %H:%M")
-    end = params.end.strftime("%y-%m-%d %H:%M")
+    # Same values the raw SQL used: the wall-clock time to the minute, offset dropped.
+    start = params.start.replace(second=0, microsecond=0, tzinfo=None)
+    end = params.end.replace(second=0, microsecond=0, tzinfo=None)
 
-    calendar_manager = CalendarManager(db_handler)
+    calendar_manager = CalendarManager(db_session)
     al_entitlement = 9999
     matching_user = user.cognito_client.get_user_from_sub(user_sub)
     user_attr = matching_user.get("Attributes", [])
@@ -68,11 +75,21 @@ async def book_leave(
         _site = user.groups[0] if len(user.groups) == 1 else "all"
 
     if event_type["name"] != "annual_leave" or user.is_admin:
-        existing_calendar_sql = "SELECT id from calendar where user_sub='%s' and ('%s' between start and end or '%s' between start and end) and status != 'Rejected'" % (user_sub, start, end,)
+        same_owner = Calendar.user_sub == user_sub
     else:
-        existing_calendar_sql = "SELECT id from calendar where site='%s' and ('%s' between start and end or '%s' between start and end) and status != 'Rejected'" % (_site, start, end,)
+        same_owner = Calendar.site == _site
 
-    existing_calendar = db_handler.fetchone(existing_calendar_sql)
+    existing_calendar = fetch_one(
+        db_session,
+        select(Calendar.id).where(
+            same_owner,
+            or_(
+                literal(start, DateTime).between(Calendar.start, Calendar.end),
+                literal(end, DateTime).between(Calendar.start, Calendar.end),
+            ),
+            Calendar.status != "Rejected",
+        ),
+    )
     if existing_calendar is not None:
         raise HTTPException(status_code=400, detail="Overlaps existing schedule.")
     
@@ -107,8 +124,19 @@ async def book_leave(
         leave_status = "Approved"
 
     title = f"{event_type['description']} - {user_name}"
-    calendar_sql = "INSERT INTO calendar (event_type_id, user_sub, title, start, end, status, added_by, site, notes, days) VALUES (%s, '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', %s)" % (event_type["id"], user_sub, title, start, end, leave_status, user.sub, _site, params.notes, days_taken,)
-    db_handler.execute(calendar_sql, True)
+    db_session.execute(insert(Calendar).values(
+        event_type_id=event_type["id"],
+        user_sub=user_sub,
+        title=title,
+        start=start,
+        end=end,
+        status=leave_status,
+        added_by=user.sub,
+        site=_site,
+        notes=params.notes,
+        days=days_taken,
+    ))
+    db_session.commit()
 
     
     
@@ -130,13 +158,16 @@ async def confirm_leave(
     user=Depends(verify_token),
 ):
     
-    db_handler = user.db_handler
+    db_session = user.db_session
     
     if not user.is_admin:
         raise HTTPException(status_code=403, detail="Not authorized to do this")
         
-    calendar_sql = "SELECT id, user_sub, start, end, added_by from calendar where status='Pending' and id=%s" % (event_id,)
-    event = db_handler.fetchone(calendar_sql)
+    event = fetch_one(
+        db_session,
+        select(Calendar.id, Calendar.user_sub, Calendar.start, Calendar.end, Calendar.added_by)
+        .where(Calendar.status == "Pending", Calendar.id == event_id),
+    )
 
     if event is None:
         raise HTTPException(status_code=404, detail="Event does not exist.")
@@ -145,8 +176,10 @@ async def confirm_leave(
         raise HTTPException(status_code=403, detail="Not colleagues.")
     
     metadata_new = {"reason": notes.notes} if notes.notes is not None else {"reason": ""}
-    update_sql = "update calendar set status='%s', metadata='%s' where id = %s" % (decision.value, json.dumps(metadata_new), event_id,)
-    db_handler.execute(update_sql, True)
+    db_session.execute(
+        update(Calendar).where(Calendar.id == event_id).values(status=decision.value, metadata_=metadata_new)
+    )
+    db_session.commit()
 
     email_template = SESTemplates.ANNUAL_LEAVE_APPROVED if decision == LeaveDecision.APPROVED else SESTemplates.ANNUAL_LEAVE_REJECTED
     _tz = pytz.timezone("Europe/London")
@@ -159,7 +192,7 @@ async def confirm_leave(
         "notes": metadata_new["reason"]
     }
 
-    calendar_manager = CalendarManager(db_handler)
+    calendar_manager = CalendarManager(db_session)
     ses_client = SESClient()
     background_tasks.add_task(
         ses_client.send_user_email,

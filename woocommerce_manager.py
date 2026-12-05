@@ -1,4 +1,14 @@
-from wp_db_handler import DBHandler
+from sqlalchemy import and_, func, select
+from sqlalchemy.orm import Session, aliased
+
+from database import fetch_all
+from database.models import (
+    WpWcOrderAddresses,
+    WpWcOrders,
+    WpWcProductMetaLookup,
+    WpWoocommerceOrderItemmeta,
+    WpWoocommerceOrderItems,
+)
 from data_structures import ItemOut, OrderUpdateOut
 from woocommerce import API
 from pydantic_settings import BaseSettings
@@ -17,8 +27,8 @@ class WoocommerceApiSettings(BaseSettings):
 
 class WoocommerceManager:
 
-    def __init__(self, db_handler: DBHandler):
-        self._db_handler = db_handler
+    def __init__(self, db_session: Session):
+        self._db_session = db_session
         self._wc_settings = WoocommerceApiSettings()
         self._wc_api = API(
             url=self._wc_settings.url,
@@ -31,58 +41,94 @@ class WoocommerceManager:
         Get the most popular items from the last week.
         """
 
-        items = self._db_handler.fetchall("""
-                select oi.order_item_name, count(oi.order_item_id) AS `item_total`
-                from wp_woocommerce_order_items oi
-                inner join wp_wc_orders orders on oi.order_id=orders.id
-                where oi.order_item_type='line_item'
-                and datediff(current_date, orders.date_created_gmt) < 7
-                group by oi.order_item_name;
-                """
-                )
+        stmt = (
+            select(
+                WpWoocommerceOrderItems.order_item_name,
+                func.count(WpWoocommerceOrderItems.order_item_id).label("item_total"),
+            )
+            .join(WpWcOrders, WpWoocommerceOrderItems.order_id == WpWcOrders.id)
+            .where(
+                WpWoocommerceOrderItems.order_item_type == "line_item",
+                func.datediff(func.current_date(), WpWcOrders.date_created_gmt) < 7,
+            )
+            .group_by(WpWoocommerceOrderItems.order_item_name)
+        )
+        items = fetch_all(self._db_session, stmt)
         total_items = sum([_item["item_total"] for _item in items])
         return {
             "total": total_items,
             "popular": items,
         }
 
+    @staticmethod
+    def _full_address(addr):
+        return func.concat(
+            func.coalesce(addr.address_1, ""), ", ",
+            func.coalesce(addr.address_2, ""), ", ",
+            func.coalesce(addr.state, ""), ", ",
+            func.coalesce(addr.city, ""), ", ",
+            func.coalesce(addr.postcode, ""),
+        )
+
     def get_orders(self):
         """
         Get the individual orders awaiting response.
         """
 
-        on_hold_orders = self._db_handler.fetchall(
-            """
-            SELECT o.id, o.total_amount, o.transaction_id, addr.name, addr.address, addr2.address as `address`, addr.email, o.date_created_gmt
-            FROM wp_wc_orders o 
-            LEFT OUTER JOIN (
-            SELECT a1.order_id, concat(a1.first_name, ' ', a1.last_name) as `name`, concat(coalesce(a1.address_1, ''), ', ', coalesce(a1.address_2, ''), ', ', coalesce(a1.state, ''), ', ', coalesce(a1.city, ''), ', ', coalesce(a1.postcode, '')) as `address`, a1.email 
-            from wp_wc_order_addresses a1 where a1.address_type='shipping'
-            ) as addr on o.id=addr.order_id
-            LEFT OUTER JOIN (
-            SELECT a.order_id, concat(a.first_name, ' ', a.last_name) as `name`, concat(coalesce(a.address_1, ''), ', ', coalesce(a.address_2, ''), ', ', coalesce(a.state, ''), ', ', coalesce(a.city, ''), ', ', coalesce(a.postcode, '')) as `address`, a.email 
-            from wp_wc_order_addresses a where a.address_type='billing'
-            ) as addr2 on o.id=addr2.order_id
-            where o.type='shop_order' and o.`status`='wc-on-hold' 
-            order by o.date_created_gmt desc;
-            """
+        # Name and email come from the shipping address, the address itself from billing
+        # (as the raw SQL did: its second `address` column overwrote the first).
+        shipping = aliased(WpWcOrderAddresses)
+        billing = aliased(WpWcOrderAddresses)
+        orders_stmt = (
+            select(
+                WpWcOrders.id,
+                WpWcOrders.total_amount,
+                WpWcOrders.transaction_id,
+                func.concat(shipping.first_name, " ", shipping.last_name).label("name"),
+                self._full_address(billing).label("address"),
+                shipping.email,
+                WpWcOrders.date_created_gmt,
+            )
+            .outerjoin(shipping, and_(WpWcOrders.id == shipping.order_id, shipping.address_type == "shipping"))
+            .outerjoin(billing, and_(WpWcOrders.id == billing.order_id, billing.address_type == "billing"))
+            .where(WpWcOrders.type == "shop_order", WpWcOrders.status == "wc-on-hold")
+            .order_by(WpWcOrders.date_created_gmt.desc())
         )
+        on_hold_orders = fetch_all(self._db_session, orders_stmt)
+
+        product_meta = aliased(WpWoocommerceOrderItemmeta)
+        qty_meta = aliased(WpWoocommerceOrderItemmeta)
+        oim_sku = (
+            select(
+                product_meta.meta_value,
+                product_meta.order_item_id,
+                product_meta.meta_key,
+                WpWcProductMetaLookup.sku,
+            )
+            .join(WpWcProductMetaLookup, product_meta.meta_value == WpWcProductMetaLookup.product_id)
+            .subquery("oim_sku")
+        )
+
         orders_out = []
         for _order in on_hold_orders:
-            items = self._db_handler.fetchall("""
-                    SELECT oi.order_item_name AS product_name,
-                    oim_qty.meta_value AS quantity, oim_sku.sku as product_sku, oim_sku.meta_value AS product_id
-                    FROM wp_woocommerce_order_items oi
-                    LEFT JOIN (
-                        select b_meta.meta_value, b_meta.order_item_id, b_meta.meta_key, lookup.sku 
-                        from wp_woocommerce_order_itemmeta b_meta
-                        inner join wp_wc_product_meta_lookup lookup on b_meta.meta_value=lookup.product_id
-                    ) oim_sku 
-                    ON oi.order_item_id = oim_sku.order_item_id AND oim_sku.meta_key = '_product_id'
-                    LEFT JOIN wp_woocommerce_order_itemmeta oim_qty 
-                    ON oi.order_item_id = oim_qty.order_item_id AND oim_qty.meta_key = '_qty'
-                    WHERE oim_qty.meta_key = '_qty'AND oi.order_id = {};
-                """.format(_order['id']))
+            items_stmt = (
+                select(
+                    WpWoocommerceOrderItems.order_item_name.label("product_name"),
+                    qty_meta.meta_value.label("quantity"),
+                    oim_sku.c.sku.label("product_sku"),
+                    oim_sku.c.meta_value.label("product_id"),
+                )
+                .outerjoin(oim_sku, and_(
+                    WpWoocommerceOrderItems.order_item_id == oim_sku.c.order_item_id,
+                    oim_sku.c.meta_key == "_product_id",
+                ))
+                .outerjoin(qty_meta, and_(
+                    WpWoocommerceOrderItems.order_item_id == qty_meta.order_item_id,
+                    qty_meta.meta_key == "_qty",
+                ))
+                .where(qty_meta.meta_key == "_qty", WpWoocommerceOrderItems.order_id == _order["id"])
+            )
+            items = fetch_all(self._db_session, items_stmt)
             
             order_items = []
             for _item in items:
@@ -107,6 +153,12 @@ class WoocommerceManager:
             orders_out.append(order_update_out)
 
         return orders_out
+
+    def product_ids_for_skus(self, skus) -> list[int]:
+        """Product IDs matching the given SKUs."""
+
+        stmt = select(WpWcProductMetaLookup.product_id).where(WpWcProductMetaLookup.sku.in_([str(_sku) for _sku in skus]))
+        return list(self._db_session.scalars(stmt))
     
     def update_product(self, product_id, **kwargs):
 

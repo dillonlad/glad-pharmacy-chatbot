@@ -8,7 +8,11 @@ import mimetypes
 from datetime import datetime
 from fastapi import HTTPException
 from kms_client import KMSClient
-from wp_db_handler import DBHandler
+from sqlalchemy import case, func, insert, select, update
+from sqlalchemy.orm import Session
+
+from database import fetch_all, fetch_one
+from database.models import Conversations, Messages, WhatsappTemplates
 from s3_client import S3Client, S3Settings
 from webpush_client import WebpushClient
 from logging import getLogger
@@ -31,17 +35,25 @@ class WhatsAppClient:
     Wrapper class for AWS End User Messaging (WhatsApp)
     """
 
-    def __init__(self, db_handler: DBHandler):
+    def __init__(self, db_session: Session):
         
         self._settings = WhatsAppSettings()
         self._kms_client = KMSClient()
-        self._db_handler = db_handler
+        self._db_session = db_session
         self._socialmessaging_client = boto3.client('socialmessaging')
         self._logger = getLogger("fastapi")
 
         s3_whatsapp_settings = S3Settings()
         s3_whatsapp_settings.form_uploads_bucket = self._settings.s3_bucket_name
         self._s3_client = S3Client(s3_whatsapp_settings)
+
+    def _get_opted_in_conversation(self, conversation_id):
+        stmt = select(Conversations.id, Conversations.phone_number, Conversations.profile_name).where(
+            Conversations.id == conversation_id,
+            Conversations.preference > 0,
+            Conversations.on_wa == 1,
+        )
+        return fetch_one(self._db_session, stmt)
 
     def send_first_template_message(self, recipient):
         """
@@ -86,15 +98,14 @@ class WhatsAppClient:
 
         previous_messages = self.get_conversation(conversation_id) if previous_messages is None else previous_messages
 
-        conversation = self._db_handler.fetchone(
-            "SELECT id, phone_number, profile_name from conversations where id = {} and preference > 0 and on_wa = 1".format(conversation_id)
-        ) if conversation is None else conversation
+        conversation = self._get_opted_in_conversation(conversation_id) if conversation is None else conversation
 
         if conversation is None:
             raise HTTPException(status_code=406, detail="No opted in user.")
         
-        template = self._db_handler.fetchone(
-            "SELECT description FROM whatsapp_templates where name = '{}'".format(template_name)
+        template = fetch_one(
+            self._db_session,
+            select(WhatsappTemplates.description).where(WhatsappTemplates.name == template_name),
         )
         if template is None:
             raise HTTPException(status_code=404, detail="No template.")
@@ -127,11 +138,14 @@ class WhatsAppClient:
             metadata_dict = {
                             "template": template["description"]
                         }
-            metadata = json.dumps(metadata_dict)
-
-            sql = "INSERT INTO messages (conversation_id, type, message, metadata, is_me) \
-                VALUES (%s, 'template', '%s', '%s', 1)" % (conversation_id, encrypted_message, metadata)
-            self._db_handler.execute(sql, commit=True)
+            self._db_session.execute(insert(Messages).values(
+                conversation_id=conversation_id,
+                type="template",
+                message=encrypted_message,
+                metadata_=metadata_dict,
+                is_me=1,
+            ))
+            self._db_session.commit()
 
         else:
             raise HTTPException(status_code=500, detail="Failed to send WhatsApp message.")
@@ -154,9 +168,7 @@ class WhatsAppClient:
         """
 
         previous_messages = self.get_conversation(conversation_id)
-        conversation = self._db_handler.fetchone(
-            "SELECT id, phone_number, profile_name from conversations where id = {} and preference > 0 and on_wa=1".format(conversation_id)
-        )
+        conversation = self._get_opted_in_conversation(conversation_id)
         if conversation is None:
             raise HTTPException(status_code=406, detail="No opted in user.")
 
@@ -236,10 +248,12 @@ class WhatsAppClient:
 
             encrypted_message = self._kms_client.encrypt_message(message)
 
-            sql = "INSERT INTO messages (conversation_id, message, is_me) \
-                VALUES (%s, '%s', 1)" % (conversation_id, encrypted_message) if message_type == "text" else "INSERT \
-                    INTO messages (conversation_id, message, is_me) VALUES (%s, '%s', 1)" % (conversation_id, encrypted_message)
-            self._db_handler.execute(sql, commit=True)
+            self._db_session.execute(insert(Messages).values(
+                conversation_id=conversation_id,
+                message=encrypted_message,
+                is_me=1,
+            ))
+            self._db_session.commit()
 
         else:
             raise HTTPException(status_code=500, detail="Failed to send WhatsApp message.")
@@ -253,25 +267,38 @@ class WhatsAppClient:
         :return channels: Fictionary containing a list of conversations and their last message.
         """
         
-        sql = """
-                select conversations.id, conversations.profile_name, conversations.display_name as `title`, top_message.created as `date`, case when top_message.message is not null and top_message.message != '' then top_message.message when top_message.metadata is not null then 'Multimedia' else 'No Messages' end as `subtitle`, conversations.read, conversations.on_wa
-                from conversations
-                left outer join (
-                SELECT m1.conversation_id, m1.message, m1.metadata, m1.created
-                FROM messages m1
-                JOIN (
-                SELECT conversation_id, MAX(created) AS latest
-                FROM messages
-                GROUP BY conversation_id
-                ) m2 ON m1.conversation_id = m2.conversation_id 
-                AND m1.created = m2.latest
-                ORDER BY m1.created DESC
-                ) top_message on conversations.id=top_message.conversation_id
-                where conversations.preference > 0 and conversations.active = 1
-                order by conversations.read asc, top_message.created desc
-              """
+        # Latest message per conversation.
+        latest = (
+            select(Messages.conversation_id, func.max(Messages.created).label("latest"))
+            .group_by(Messages.conversation_id)
+            .subquery("m2")
+        )
+        top_message = (
+            select(Messages.conversation_id, Messages.message, Messages.metadata_.label("metadata"), Messages.created)
+            .join(latest, (Messages.conversation_id == latest.c.conversation_id) & (Messages.created == latest.c.latest))
+            .subquery("top_message")
+        )
+        subtitle = case(
+            ((top_message.c.message.is_not(None)) & (top_message.c.message != ""), top_message.c.message),
+            (top_message.c.metadata.is_not(None), "Multimedia"),
+            else_="No Messages",
+        )
+        stmt = (
+            select(
+                Conversations.id,
+                Conversations.profile_name,
+                Conversations.display_name.label("title"),
+                top_message.c.created.label("date"),
+                subtitle.label("subtitle"),
+                Conversations.read,
+                Conversations.on_wa,
+            )
+            .outerjoin(top_message, Conversations.id == top_message.c.conversation_id)
+            .where(Conversations.preference > 0, Conversations.active == 1)
+            .order_by(Conversations.read.asc(), top_message.c.created.desc())
+        )
 
-        channels = self._db_handler.fetchall(sql)
+        channels = fetch_all(self._db_session, stmt)
         decrypted_channels = []
         current_date = datetime.now().date()
         for _channel in channels:
@@ -294,14 +321,22 @@ class WhatsAppClient:
         :return: Dictionary containing the full list of messages in a conversations and the status of conversations
         """
         
-        sql = """
-                SELECT messages.id, messages.type, messages.message, messages.metadata, messages.is_me, messages.status, messages.created, conversations.on_wa 
-                from conversations
-                inner join messages on conversations.id=messages.conversation_id 
-                where conversations.id = {} and conversations.active=1
-                order by messages.created asc;
-              """.format(id)
-        messages = self._db_handler.fetchall(sql)
+        stmt = (
+            select(
+                Messages.id,
+                Messages.type,
+                Messages.message,
+                Messages.metadata_.label("metadata"),
+                Messages.is_me,
+                Messages.status,
+                Messages.created,
+                Conversations.on_wa,
+            )
+            .join(Messages, Conversations.id == Messages.conversation_id)
+            .where(Conversations.id == id, Conversations.active == 1)
+            .order_by(Messages.created.asc())
+        )
+        messages = fetch_all(self._db_session, stmt)
         formatted_messages = []
         last_user_msg_dt = None
 
@@ -313,7 +348,8 @@ class WhatsAppClient:
             if message["message"] != "":
                 _message["message"] = self._kms_client.decrypt_message(message["message"])
             
-            metadata = json.loads(message["metadata"]) if message["metadata"] else None
+            # The JSON column comes back already decoded.
+            metadata = message["metadata"] if message["metadata"] else None
             if message["type"] != "text" and metadata:
                 s3_key = metadata.get("fp", )
                 presigned_url = self._s3_client.get_form_presigned_url(s3_key)
@@ -328,8 +364,8 @@ class WhatsAppClient:
             on_wa = message["on_wa"]
 
         if mark_as_read is True:
-            update_sql = """update conversations set `read`=1 where id = {}""".format(id)
-            self._db_handler.execute(update_sql, commit=True)
+            self._db_session.execute(update(Conversations).where(Conversations.id == id).values(read=1))
+            self._db_session.commit()
 
         if last_user_msg_dt is None:
             return {
@@ -354,9 +390,8 @@ class WhatsAppClient:
         Get the number of unread messages. (For the number shows above WhatsApp icon)
         """
 
-        sql = "SELECT COUNT(id) AS unread_messages FROM conversations where `read`=0"
-        _count = self._db_handler.fetchone(sql)
-        return _count["unread_messages"]
+        stmt = select(func.count(Conversations.id)).where(Conversations.read == 0)
+        return self._db_session.scalar(stmt)
     
     def update_message_status(self, whatsapp_webhook_entry):
         """
@@ -368,51 +403,62 @@ class WhatsAppClient:
         wamid = status_update.get("id", None)
         recipient_phone_number = status_update["recipient_id"]
 
-        with self._db_handler._cursor as cursor:
-            # Check if this is a repeated SQS message
+        message_columns = select(Messages.id, Messages.metadata_.label("metadata"), Messages.update_timestamp)
+        # The latest message we sent to this phone number.
+        latest_sent_to_number = (
+            message_columns
+            .join(Conversations, Conversations.id == Messages.conversation_id)
+            .where(Conversations.phone_number == recipient_phone_number, Messages.is_me == 1)
+            .order_by(Messages.created.desc())
+            .limit(1)
+        )
 
-            if wamid is not None:
-                cursor.execute("SELECT `messages`.id, `messages`.metadata, `messages`.update_timestamp from messages where `messages`.wamid = %s", (wamid,))
-                message = cursor.fetchone()
-                if message is None:
-                    cursor.execute("SELECT `messages`.id, `messages`.metadata, `messages`.update_timestamp from `conversations` inner join messages where `conversations`.phone_number = %s and `messages`.is_me=1 order by `messages`.created desc limit 1", (recipient_phone_number,))
-                    message = cursor.fetchone()
-                if message is None:
-                    self._logger.debug("No message found")
-                    return
-            else:
-                cursor.execute("SELECT `messages`.id, `messages`.metadata, `messages`.update_timestamp from `conversations` inner join messages where `conversations`.phone_number = %s and `messages`.is_me=1 and `messages`.type='template' order by `messages`.created desc limit 1", (recipient_phone_number,))
-                message = cursor.fetchone()
-            
-            update_ts = int(status_update["timestamp"])
-            new_status = status_update["status"]
-
-            previous_update = message["update_timestamp"]
-            if previous_update is not None and previous_update > update_ts:
-                self._logger.debug("Not overwriting newer update")
+        if wamid is not None:
+            message = fetch_one(self._db_session, message_columns.where(Messages.wamid == wamid))
+            if message is None:
+                message = fetch_one(self._db_session, latest_sent_to_number)
+            if message is None:
+                self._logger.debug("No message found")
                 return
-            
-            if new_status.lower() == "failed":
-                
-                metadata = json.loads(message["metadata"]) if message["metadata"] is not None else {}
-                metadata["failed_reason"] = status_update["errors"]
-                message_undeliverable_error = next((err for err in status_update["errors"] if err.get("code", None) == 131026), None)
-                metadata = json.dumps(metadata)
+        else:
+            message = fetch_one(self._db_session, latest_sent_to_number.where(Messages.type == "template"))
+            if message is None:
+                self._logger.debug("No template message found")
+                return
+        
+        update_ts = int(status_update["timestamp"])
+        new_status = status_update["status"]
 
-                if message_undeliverable_error is not None:
-
-                    # Number is not on whatsapp
-                    cursor.execute(
-                        "UPDATE conversations set `on_wa`=0 where id=(select `messages`.conversation_id from `messages` where `messages`.id=%s limit 1)", (message["id"],)
-                    )
-            else:
-                metadata = message["metadata"]
+        previous_update = message["update_timestamp"]
+        if previous_update is not None and previous_update > update_ts:
+            self._logger.debug("Not overwriting newer update")
+            return
+        
+        if new_status.lower() == "failed":
             
-            cursor.execute(
-                    "UPDATE messages set `status`=%s, wamid=%s, metadata=%s, update_timestamp=%s where id = %s", (new_status, wamid, metadata, update_ts, message["id"],)
+            # The JSON column comes back already decoded.
+            metadata = dict(message["metadata"]) if message["metadata"] is not None else {}
+            metadata["failed_reason"] = status_update["errors"]
+            message_undeliverable_error = next((err for err in status_update["errors"] if err.get("code", None) == 131026), None)
+
+            if message_undeliverable_error is not None:
+
+                # Number is not on whatsapp
+                conversation_id = (
+                    select(Messages.conversation_id).where(Messages.id == message["id"]).limit(1).scalar_subquery()
                 )
-            self._db_handler._conn.commit()
-            self._db_handler._conn.close()
+                self._db_session.execute(
+                    update(Conversations).where(Conversations.id == conversation_id).values(on_wa=0)
+                )
+        else:
+            metadata = message["metadata"]
+        
+        self._db_session.execute(
+            update(Messages)
+            .where(Messages.id == message["id"])
+            .values(status=new_status, wamid=wamid, metadata_=metadata, update_timestamp=update_ts)
+        )
+        self._db_session.commit()
 
     def process_incoming_message(self, whatsapp_webhook_entry, message_id):
         """
@@ -420,7 +466,6 @@ class WhatsAppClient:
         :param whatsapp_webhook_entry: Dictionary containing WhatsApp webhook body stored in SQS.
         :param message_id: SNS message ID.
         """
-        self._db_handler.start_session()
         if "messages" not in whatsapp_webhook_entry["changes"][0]["value"]:
             self._logger.info("Other WhatsApp queued message")
             if "statuses" in whatsapp_webhook_entry["changes"][0]["value"]:
@@ -432,7 +477,7 @@ class WhatsAppClient:
         
         self._logger.debug("extracting")
 
-        webpush_client = WebpushClient(db_handler=self._db_handler)
+        webpush_client = WebpushClient(db_session=self._db_session)
 
         # Extract message details
         phone_number = whatsapp_webhook_entry["changes"][0]["value"]["messages"][0]["from"]
@@ -443,121 +488,133 @@ class WhatsAppClient:
 
         try:
 
-            with self._db_handler._cursor as cursor:
-                # Check if this is a repeated SQS message
-                cursor.execute("select id from messages where sns_message_id = %s", (message_id,))
-                existing_message = cursor.fetchone()
+            # Check if this is a repeated SQS message
+            existing_message = fetch_one(
+                self._db_session, select(Messages.id).where(Messages.sns_message_id == message_id)
+            )
 
-                if existing_message is not None:
-                    self._logger.debug("repeated message")
-                    return
+            if existing_message is not None:
+                self._logger.debug("repeated message")
+                return
 
-                # 1️⃣ Check if the phone number exists in `conversations`
-                cursor.execute("SELECT id FROM conversations WHERE phone_number = %s", (phone_number,))
-                conversation = cursor.fetchone()
+            # 1️⃣ Check if the phone number exists in `conversations`
+            conversation = fetch_one(
+                self._db_session, select(Conversations.id).where(Conversations.phone_number == phone_number)
+            )
 
-                new_convo = False
-                if not conversation:
-                    self._logger.debug("Adding new conversation.")
-                    # 2️⃣ If not found, create a new conversation
-                    cursor.execute(
-                        "INSERT INTO conversations (phone_number, profile_name, display_name) VALUES (%s, %s, %s)",
-                        (phone_number, profile_name, profile_name)
+            new_convo = False
+            if not conversation:
+                self._logger.debug("Adding new conversation.")
+                # 2️⃣ If not found, create a new conversation
+                new_conversation = Conversations(
+                    phone_number=phone_number,
+                    profile_name=profile_name,
+                    display_name=profile_name,
+                )
+                self._db_session.add(new_conversation)
+                self._db_session.commit()
+                conversation_id = new_conversation.id
+                new_convo = True
+                self.send_first_template_message(phone_number)
+            else:
+                self._logger.debug("Using existing conversation.")
+                conversation_id = conversation["id"]
+
+            if message_type == "text":
+                # Handle text messages
+                self._logger.debug("Message type text")
+                message_text = message["text"]["body"]
+                preference = 2
+                msg_lower = message_text.lower()
+                if msg_lower in ["opt-out completely", "unsubscribe", "stop"]:
+                    self._logger.debug(f"User opting out completely")
+                    preference = 0
+                elif msg_lower == "no promotions":
+                    self._logger.debug(f"User opted out of promotions")
+                    preference = 1
+                # 3️⃣ Encrypt the message
+                encrypted_message = self._kms_client.encrypt_message(message_text)
+                # 4️⃣ Save the message
+                self._db_session.execute(insert(Messages).values(
+                    conversation_id=conversation_id,
+                    wamid=wamid,
+                    message=encrypted_message,
+                    sns_message_id=message_id,
+                ))
+                if new_convo is False:
+                    self._db_session.execute(
+                        update(Conversations)
+                        .where(Conversations.id == conversation_id)
+                        .values(read=0, preference=preference)
                     )
-                    self._db_handler._conn.commit()
-                    conversation_id = cursor.lastrowid
-                    new_convo = True
-                    self.send_first_template_message(phone_number)
-                else:
-                    self._logger.debug("Using existing conversation.")
-                    conversation_id = conversation["id"]
-
-                if message_type == "text":
-                    # Handle text messages
-                    self._logger.debug("Message type text")
-                    message_text = message["text"]["body"]
-                    preference = 2
-                    msg_lower = message_text.lower()
-                    if msg_lower in ["opt-out completely", "unsubscribe", "stop"]:
-                        self._logger.debug(f"User opting out completely")
-                        preference = 0
-                    elif msg_lower == "no promotions":
-                        self._logger.debug(f"User opted out of promotions")
-                        preference = 1
-                    # 3️⃣ Encrypt the message
-                    encrypted_message = self._kms_client.encrypt_message(message_text)
-                    # 4️⃣ Save the message
-                    cursor.execute(
-                        "INSERT INTO messages (conversation_id, wamid, message, sns_message_id) VALUES (%s, %s, %s, %s)",
-                        (conversation_id, wamid, encrypted_message, message_id)
-                    )
-                    if new_convo is False:
-                        cursor.execute(
-                            "UPDATE conversations set `read`=0, `preference`=%s where id = %s", (preference, conversation_id,)
-                        )
-                    self._db_handler._conn.commit()
-                
-                    # 4️⃣ Handle Media Messages (Images, Videos, Audio, Documents)
-                elif message_type in ["image", "video", "document", "audio"]:
-                    
-                    self._logger.debug(f"Message type {message_type}")
-                    media_id = message[message_type]["id"]
-                    file_extension = ""
-
-                    # If it's a document, get the filename extension
-                    if message_type == "document":
-                        file_extension = os.path.splitext(message["document"]["filename"])[-1]
-                        s3_key = f"whatsapp-media/{message_type}/{media_id}{file_extension}"
-                    else:
-                        s3_key = f"whatsapp-media/{message_type}/"
-
-                    self._logger.debug("Uploading media to s3.")
-                    # Retrieve media from WhatsApp and store in S3 using AWS End User Messaging Social
-                    response = self._socialmessaging_client.get_whatsapp_message_media(
-                        mediaId=media_id,
-                        originationPhoneNumberId=self._settings.phone_number_id,
-                        destinationS3File={
-                            'bucketName': self._settings.s3_bucket_name,
-                            'key': s3_key
-                        }
-                    )
-
-                    if message_type != "document":
-                        # For other media types, try to get the file extension from the MIME type.
-                        mime_type = message[message_type].get("mime_type")
-                        if mime_type:
-                            # Guess the extension based on the MIME type (returns something like ".jpg")
-                            file_extension = mimetypes.guess_extension(mime_type) or ""
-                            file_extension = ".jpeg" if file_extension == ".jpg" else file_extension
-
-                    # Construct the S3 URL
-                    fp = f"{s3_key}{media_id}{file_extension}"
-
-                    metadata = json.dumps({
-                        "fp": fp
-                    })
-
-                    caption = message.get(message_type, {}).get("caption", "")
-                    if caption != "":
-                        caption = self._kms_client.encrypt_message(caption)
-
-                    # Save the media URL in the database
-                    cursor.execute(
-                        "INSERT INTO messages (conversation_id, wamid, type, message, metadata, sns_message_id) VALUES (%s, %s, %s, %s, %s, %s)",
-                        (conversation_id, wamid, message_type, caption, metadata, message_id)
-                    )
-
-                    if new_convo is False:
-                        cursor.execute(
-                            "UPDATE conversations set `read`=0 where id = %s", (conversation_id,)
-                        )
-
-                    self._db_handler._conn.commit()
+                self._db_session.commit()
             
-                webpush_client.send_push("New WhatsApp message", "You have received a new WhatsApp message from {}".format(profile_name), "/whatsapp")
+                # 4️⃣ Handle Media Messages (Images, Videos, Audio, Documents)
+            elif message_type in ["image", "video", "document", "audio"]:
+                
+                self._logger.debug(f"Message type {message_type}")
+                media_id = message[message_type]["id"]
+                file_extension = ""
+
+                # If it's a document, get the filename extension
+                if message_type == "document":
+                    file_extension = os.path.splitext(message["document"]["filename"])[-1]
+                    s3_key = f"whatsapp-media/{message_type}/{media_id}{file_extension}"
+                else:
+                    s3_key = f"whatsapp-media/{message_type}/"
+
+                self._logger.debug("Uploading media to s3.")
+                # Retrieve media from WhatsApp and store in S3 using AWS End User Messaging Social
+                response = self._socialmessaging_client.get_whatsapp_message_media(
+                    mediaId=media_id,
+                    originationPhoneNumberId=self._settings.phone_number_id,
+                    destinationS3File={
+                        'bucketName': self._settings.s3_bucket_name,
+                        'key': s3_key
+                    }
+                )
+
+                if message_type != "document":
+                    # For other media types, try to get the file extension from the MIME type.
+                    mime_type = message[message_type].get("mime_type")
+                    if mime_type:
+                        # Guess the extension based on the MIME type (returns something like ".jpg")
+                        file_extension = mimetypes.guess_extension(mime_type) or ""
+                        file_extension = ".jpeg" if file_extension == ".jpg" else file_extension
+
+                # Construct the S3 URL
+                fp = f"{s3_key}{media_id}{file_extension}"
+
+                metadata = {
+                    "fp": fp
+                }
+
+                caption = message.get(message_type, {}).get("caption", "")
+                if caption != "":
+                    caption = self._kms_client.encrypt_message(caption)
+
+                # Save the media URL in the database
+                self._db_session.execute(insert(Messages).values(
+                    conversation_id=conversation_id,
+                    wamid=wamid,
+                    type=message_type,
+                    message=caption,
+                    metadata_=metadata,
+                    sns_message_id=message_id,
+                ))
+
+                if new_convo is False:
+                    self._db_session.execute(
+                        update(Conversations).where(Conversations.id == conversation_id).values(read=0)
+                    )
+
+                self._db_session.commit()
+            
+            webpush_client.send_push("New WhatsApp message", "You have received a new WhatsApp message from {}".format(profile_name), "/whatsapp")
             
             return {"statusCode": 200, "body": json.dumps({"message": "Message stored successfully"})}
 
         except Exception as e:
+            self._db_session.rollback()
             print(traceback.format_exc())
             return {"statusCode": 500, "body": json.dumps({"error": str(e)})}

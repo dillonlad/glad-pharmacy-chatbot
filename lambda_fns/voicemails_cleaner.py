@@ -1,5 +1,14 @@
-import pymysql
+import os
+import sys
+from urllib.parse import quote_plus
+
 import boto3
+from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.orm import Session
+
+# Run from the repo: use the API's models.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from database.models import Voicemails
 
 # -------- CONFIGURATION -------- #
 # MySQL configuration
@@ -16,23 +25,19 @@ AWS_REGION = 'eu-west-2'
 
 def fetch_filenames():
     """Fetch filenames from voicemails table where read = 1"""
-    connection = pymysql.connect(
-        host=MYSQL_HOST,
-        port=MYSQL_PORT,
-        user=MYSQL_USER,
-        password=MYSQL_PASSWORD,
-        database=MYSQL_DATABASE
+    engine = create_engine(
+        f"mysql+pymysql://{quote_plus(MYSQL_USER)}:{quote_plus(MYSQL_PASSWORD)}@{MYSQL_HOST}:{MYSQL_PORT}/{MYSQL_DATABASE}"
     )
 
     try:
-        with connection.cursor() as cursor:
-            cursor.execute("""SELECT filename 
-                FROM voicemails 
-                WHERE `read` = 1 AND created < NOW() - INTERVAL 7 DAY""")
-            results = cursor.fetchall()
-            return [row[0] for row in results]
+        with Session(engine) as session:
+            stmt = select(Voicemails.filename).where(
+                Voicemails.read == 1,
+                Voicemails.created < func.now() - text("INTERVAL 7 DAY"),
+            )
+            return list(session.scalars(stmt))
     finally:
-        connection.close()
+        engine.dispose()
 
 def delete_s3_objects(filenames):
     """Delete objects from S3 using the list of filenames"""

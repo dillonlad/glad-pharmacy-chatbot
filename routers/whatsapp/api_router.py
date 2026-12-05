@@ -4,7 +4,10 @@ import phonenumbers
 from routers.whatsapp.data_structures import Template, MessageRequest, ChannelsOut, MessagesOut, ChannelIn, CreateChannelOut, UpdateChannel
 from auth import verify_token
 from whatsapp_client import WhatsAppClient
-from wp_db_handler import DBHandler
+from sqlalchemy import select, update
+
+from database import fetch_all, fetch_one
+from database.models import Conversations, WhatsappTemplates
 
 router = APIRouter(prefix="/whatsapp")
 
@@ -14,10 +17,17 @@ async def get_templates(user=Depends(verify_token)):
     Get a list of conversations and their latest messages
     """
 
-    db_handler = user.db_handler
+    db_session = user.db_session
 
-    sql = "select id, name, description, params, title, message_preview from whatsapp_templates where selectable=1"
-    templates = db_handler.fetchall(sql)
+    stmt = select(
+        WhatsappTemplates.id,
+        WhatsappTemplates.name,
+        WhatsappTemplates.description,
+        WhatsappTemplates.params,
+        WhatsappTemplates.title,
+        WhatsappTemplates.message_preview,
+    ).where(WhatsappTemplates.selectable == 1)
+    templates = fetch_all(db_session, stmt)
     formatted_templates = []
     for tempate in templates:
         formatted_template = tempate
@@ -34,9 +44,9 @@ async def get_channels(user=Depends(verify_token)):
     Get a list of conversations and their latest messages
     """
 
-    db_handler = user.db_handler
+    db_session = user.db_session
 
-    whatsapp_client = WhatsAppClient(db_handler)
+    whatsapp_client = WhatsAppClient(db_session)
     channels = whatsapp_client.get_channels()
 
     return channels
@@ -50,7 +60,7 @@ async def create_channel(
     Start a new chat with someone.
     """
 
-    db_handler = user.db_handler
+    db_session = user.db_session
     try:
         # Parse the phone number with the default region (GB)
         parsed_number = phonenumbers.parse(params.number, "GB")
@@ -66,16 +76,23 @@ async def create_channel(
     except Exception as e:
         raise HTTPException(status_code=550, detail="Invalid phone number.")
     
-    existing_number = db_handler.fetchone("SELECT id from `conversations` where phone_number = '%s'" % (whatsapp_number,))
+    existing_number = fetch_one(
+        db_session, select(Conversations.id).where(Conversations.phone_number == whatsapp_number)
+    )
     if existing_number is not None:
         raise HTTPException(status_code=550, detail="Phone number exists.")
     
-    db_handler.execute(
-        "INSERT INTO `conversations` (phone_number, profile_name, display_name, `read`) VALUES ('%s', '%s', '%s', 1)" % (whatsapp_number, params.name, params.display_name,)
+    new_conversation = Conversations(
+        phone_number=whatsapp_number,
+        profile_name=params.name,
+        display_name=params.display_name,
+        read=1,
     )
-    new_row = db_handler.commit(last_row_id = True)
+    db_session.add(new_conversation)
+    db_session.commit()
+    new_row = new_conversation.id
 
-    whatsapp_client = WhatsAppClient(db_handler)
+    whatsapp_client = WhatsAppClient(db_session)
     channels = whatsapp_client.get_channels()
 
     return {
@@ -91,17 +108,18 @@ async def update_channel(
     user=Depends(verify_token)
 ):
 
-    db_handler = user.db_handler
+    db_session = user.db_session
 
-    channel_sql = "select id from conversations where id=%s and active=1" % (channel_id,)
-    existing_channel = db_handler.fetchone(channel_sql)
+    existing_channel = fetch_one(
+        db_session, select(Conversations.id).where(Conversations.id == channel_id, Conversations.active == 1)
+    )
     if existing_channel is None:
         raise HTTPException(status_code=404, detail="Channel not found.")
     
-    update_sql = "update conversations set display_name='%s' where id=%s" % (params.title, channel_id,)
-    db_handler.execute(update_sql, True)
+    db_session.execute(update(Conversations).where(Conversations.id == channel_id).values(display_name=params.title))
+    db_session.commit()
 
-    whatsapp_client = WhatsAppClient(db_handler)
+    whatsapp_client = WhatsAppClient(db_session)
     channels = whatsapp_client.get_channels()
 
     return channels
@@ -113,8 +131,8 @@ async def get_conversation(id: int, user=Depends(verify_token)):
     Get a list of messages in a converation.
     """
 
-    db_handler = user.db_handler
-    whatsapp_client = WhatsAppClient(db_handler)
+    db_session = user.db_session
+    whatsapp_client = WhatsAppClient(db_session)
     messages = whatsapp_client.get_conversation(id)
 
     return messages
@@ -131,8 +149,8 @@ async def send_message(
     Send an individual whatsapp message.
     """
 
-    db_handler = user.db_handler
-    whatsapp_client = WhatsAppClient(db_handler)
+    db_session = user.db_session
+    whatsapp_client = WhatsAppClient(db_session)
     updated_messages = whatsapp_client.send_message(id, request.type, request.message)
 
     return updated_messages
@@ -144,8 +162,8 @@ async def send_template(
     params: dict,
     user=Depends(verify_token)
 ):
-    db_handler = user.db_handler
-    whatsapp_client = WhatsAppClient(db_handler)
+    db_session = user.db_session
+    whatsapp_client = WhatsAppClient(db_session)
     
     whatsapp_parameters = params.get("params", None)
     

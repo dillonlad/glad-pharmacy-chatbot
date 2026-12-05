@@ -1,78 +1,108 @@
 import json
 import boto3
 import os
-import pymysql
-from db_client import get_db_connection
+from sqlalchemy import and_, func, select
+from sqlalchemy.orm import Session, aliased
+from db_client import get_db_session
+from models import (
+    Conversations,
+    Voicemails,
+    WpFormEntries,
+    WpWcOrderAddresses,
+    WpWcOrders,
+    WpWcProductMetaLookup,
+    WpWoocommerceOrderItemmeta,
+    WpWoocommerceOrderItems,
+)
 import traceback
 
 dynamodb = boto3.resource('dynamodb', region_name='eu-west-2')
 TABLE_NAME = os.environ.get('UPDATES_TABLE_NAME')
 table = dynamodb.Table(TABLE_NAME)
 
-def get_forms(cursor):
-    cursor.execute("""
-        SELECT `form_name`, COUNT(`id`) AS `unread_entries`
-        FROM wp_form_entries
-        WHERE `viewed`=0
-        GROUP BY `form_name`;
-        """)
-    unread_forms = cursor.fetchall() # Fixed typo fetcall -> fetchall
+def fetch_all(session: Session, stmt):
+    return [dict(row) for row in session.execute(stmt).mappings().all()]
+
+def get_forms(session: Session):
+    unread_forms = fetch_all(session, (
+        select(WpFormEntries.form_name, func.count(WpFormEntries.id).label("unread_entries"))
+        .where(WpFormEntries.viewed == 0)
+        .group_by(WpFormEntries.form_name)
+    ))
     repeats = next((_form_count["unread_entries"] for _form_count in unread_forms if _form_count["form_name"] == "repeat-prescription-sign-up"), 0)
     contact_forms = next((_form_count["unread_entries"] for _form_count in unread_forms if _form_count["form_name"] == "contact-form"), 0)
     return repeats, contact_forms
         
 
-def get_total_unread_voicemails(cursor):
-    cursor.execute("""SELECT COUNT(id) as `count` from `voicemails` where `read`=0""")
-    result = cursor.fetchone()
-    return result["count"] if result else 0
+def get_total_unread_voicemails(session: Session):
+    return session.scalar(select(func.count(Voicemails.id)).where(Voicemails.read == 0)) or 0
 
-def get_unread_conversations(cursor):
+def get_unread_conversations(session: Session):
     """
     Get the number of unread messages. (For the number shows above WhatsApp icon)
     """
-    cursor.execute("SELECT COUNT(id) AS unread_messages FROM conversations where `read`=0")
-    result = cursor.fetchone()
-    return result["unread_messages"] if result else 0
+    return session.scalar(select(func.count(Conversations.id)).where(Conversations.read == 0)) or 0
 
-def get_orders(cursor):
+def _full_address(addr):
+    return func.concat(
+        func.coalesce(addr.address_1, ""), ", ",
+        func.coalesce(addr.address_2, ""), ", ",
+        func.coalesce(addr.state, ""), ", ",
+        func.coalesce(addr.city, ""), ", ",
+        func.coalesce(addr.postcode, ""),
+    )
+
+def get_orders(session: Session):
     """
     Get the individual orders awaiting response.
     """
-    cursor.execute(
-        """
-        SELECT o.id, o.total_amount, o.transaction_id, addr.name, addr.address, addr2.address as `address`, addr.email, o.date_created_gmt
-        FROM wp_wc_orders o 
-        LEFT OUTER JOIN (
-        SELECT a1.order_id, concat(a1.first_name, ' ', a1.last_name) as `name`, concat(coalesce(a1.address_1, ''), ', ', coalesce(a1.address_2, ''), ', ', coalesce(a1.state, ''), ', ', coalesce(a1.city, ''), ', ', coalesce(a1.postcode, '')) as `address`, a1.email 
-        from wp_wc_order_addresses a1 where a1.address_type='shipping'
-        ) as addr on o.id=addr.order_id
-        LEFT OUTER JOIN (
-        SELECT a.order_id, concat(a.first_name, ' ', a.last_name) as `name`, concat(coalesce(a.address_1, ''), ', ', coalesce(a.address_2, ''), ', ', coalesce(a.state, ''), ', ', coalesce(a.city, ''), ', ', coalesce(a.postcode, '')) as `address`, a.email 
-        from wp_wc_order_addresses a where a.address_type='billing'
-        ) as addr2 on o.id=addr2.order_id
-        where o.type='shop_order' and o.`status`='wc-on-hold' 
-        order by o.date_created_gmt desc;
-        """
+    # Name and email come from the shipping address, the address itself from billing
+    # (as the raw SQL did: its second `address` column overwrote the first).
+    shipping = aliased(WpWcOrderAddresses)
+    billing = aliased(WpWcOrderAddresses)
+    on_hold_orders = fetch_all(session, (
+        select(
+            WpWcOrders.id,
+            WpWcOrders.total_amount,
+            WpWcOrders.transaction_id,
+            func.concat(shipping.first_name, " ", shipping.last_name).label("name"),
+            _full_address(billing).label("address"),
+            shipping.email,
+            WpWcOrders.date_created_gmt,
+        )
+        .outerjoin(shipping, and_(WpWcOrders.id == shipping.order_id, shipping.address_type == "shipping"))
+        .outerjoin(billing, and_(WpWcOrders.id == billing.order_id, billing.address_type == "billing"))
+        .where(WpWcOrders.type == "shop_order", WpWcOrders.status == "wc-on-hold")
+        .order_by(WpWcOrders.date_created_gmt.desc())
+    ))
+
+    product_meta = aliased(WpWoocommerceOrderItemmeta)
+    qty_meta = aliased(WpWoocommerceOrderItemmeta)
+    oim_sku = (
+        select(product_meta.meta_value, product_meta.order_item_id, product_meta.meta_key, WpWcProductMetaLookup.sku)
+        .join(WpWcProductMetaLookup, product_meta.meta_value == WpWcProductMetaLookup.product_id)
+        .subquery("oim_sku")
     )
-    on_hold_orders = cursor.fetchall()
+
     orders_out = []
     for _order in on_hold_orders:
-        cursor.execute("""
-                SELECT oi.order_item_name AS product_name,
-                oim_qty.meta_value AS quantity, oim_sku.sku as product_sku, oim_sku.meta_value AS product_id
-                FROM wp_woocommerce_order_items oi
-                LEFT JOIN (
-                    select b_meta.meta_value, b_meta.order_item_id, b_meta.meta_key, lookup.sku 
-                    from wp_woocommerce_order_itemmeta b_meta
-                    inner join wp_wc_product_meta_lookup lookup on b_meta.meta_value=lookup.product_id
-                ) oim_sku 
-                ON oi.order_item_id = oim_sku.order_item_id AND oim_sku.meta_key = '_product_id'
-                LEFT JOIN wp_woocommerce_order_itemmeta oim_qty 
-                ON oi.order_item_id = oim_qty.order_item_id AND oim_qty.meta_key = '_qty'
-                WHERE oim_qty.meta_key = '_qty'AND oi.order_id = {};
-            """.format(_order['id']))
-        items = cursor.fetchall()
+        items = fetch_all(session, (
+            select(
+                WpWoocommerceOrderItems.order_item_name.label("product_name"),
+                qty_meta.meta_value.label("quantity"),
+                oim_sku.c.sku.label("product_sku"),
+                oim_sku.c.meta_value.label("product_id"),
+            )
+            .outerjoin(oim_sku, and_(
+                WpWoocommerceOrderItems.order_item_id == oim_sku.c.order_item_id,
+                oim_sku.c.meta_key == "_product_id",
+            ))
+            .outerjoin(qty_meta, and_(
+                WpWoocommerceOrderItems.order_item_id == qty_meta.order_item_id,
+                qty_meta.meta_key == "_qty",
+            ))
+            .where(qty_meta.meta_key == "_qty", WpWoocommerceOrderItems.order_id == _order["id"])
+        ))
         order_items = []
         for _item in items:
             _item_out = dict(
@@ -99,14 +129,13 @@ def get_orders(cursor):
 
 
 def lambda_handler(event, context):
-    connection = get_db_connection()
     try:
-        with connection.cursor() as cursor:
+        with get_db_session() as session:
             # Get latest updates from MySQL
-            orders = get_orders(cursor)
-            unread_conversations = get_unread_conversations(cursor)
-            voicemails = get_total_unread_voicemails(cursor)
-            repeats, contact_forms = get_forms(cursor)
+            orders = get_orders(session)
+            unread_conversations = get_unread_conversations(session)
+            voicemails = get_total_unread_voicemails(session)
+            repeats, contact_forms = get_forms(session)
             
             metadata = {
                 "updates": "current_updates",  # Partition key for the item

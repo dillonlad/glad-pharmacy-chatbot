@@ -10,7 +10,7 @@ class Config(BaseSettings):
     # CORS env vars
     ALLOWED_METHODS: list[str] = ["*"]
     ALLOWED_HEADERS: list[str] = ["*"]
-    ORIGINS: list[str] = ["http://127.0.0.1:3000", "http://localhost:3000"]
+    ORIGINS: list[str] = ["http://127.0.0.1:3000", "http://localhost:3000", "http://localhost:5173"]
     ALLOW_CREDENTIALS: bool = True
 
     cash_up_secret_arn: str

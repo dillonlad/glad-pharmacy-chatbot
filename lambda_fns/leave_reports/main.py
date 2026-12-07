@@ -13,41 +13,45 @@ SES_REGION = "eu-west-2"
 TO_EMAILS = os.environ.get("TO_EMAILS", "")
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "")
 
-def calculate_days(row, target_month, target_year):
+def _parse_local(value):
+    """Times are stored in UTC; convert to UK local time for day counting."""
+    return pd.to_datetime(value).tz_localize('UTC').tz_convert('Europe/London')
+
+
+def _span_days(start, end):
     """
-    Safely parses and calculates the calendar days or fractions of a day 
-    an event consumes strictly within the target billing month.
+    Days consumed by a start/end range: a fraction of an 8-hour (28800s) day
+    when it falls on a single date, otherwise the number of calendar dates.
+    """
+    if start >= end:
+        return 0.0
+    if start.date() == end.date():
+        return min((end - start).total_seconds() / 28800, 1.0)
+    return float((end.date() - start.date()).days + 1)
+
+
+def calculate_days(row, target_month=None, target_year=None):
+    """
+    Days a booking consumes. With target_month/target_year, only the part of
+    the booking inside that month is counted; without them, the full booking.
     """
     try:
-        # Crucial Fix: Convert raw strings/objects from API to localized pandas datetimes first
-        start = pd.to_datetime(row['start']).tz_localize('UTC').tz_convert('Europe/London')
-        end = pd.to_datetime(row['end']).tz_localize('UTC').tz_convert('Europe/London')
+        start = _parse_local(row['start'])
+        end = _parse_local(row['end'])
     except Exception:
-        print('errorr')
         import traceback
+        print(f"Could not parse dates for event {row.get('id')}")
         print(traceback.format_exc())
         return 0.0
 
-    # Define boundaries for the targeted month
-    _, last_day = calendar.monthrange(int(target_year), int(target_month))
-    month_start = pd.Timestamp(year=int(target_year), month=int(target_month), day=1, tz='Europe/London')
-    month_end = pd.Timestamp(year=int(target_year), month=int(target_month), day=last_day, hour=23, minute=59, second=59, tz='Europe/London')
+    if target_month is not None and target_year is not None:
+        _, last_day = calendar.monthrange(int(target_year), int(target_month))
+        month_start = pd.Timestamp(year=int(target_year), month=int(target_month), day=1, tz='Europe/London')
+        month_end = pd.Timestamp(year=int(target_year), month=int(target_month), day=last_day, hour=23, minute=59, second=59, tz='Europe/London')
+        start = max(start, month_start)
+        end = min(end, month_end)
 
-    # Clamp time ranges to the current target month view 
-    effective_start = max(start, month_start)
-    effective_end = min(end, month_end)
-
-    if effective_start >= effective_end:
-        return 0.0
-
-    # Condition 1: Single calendar day calculation (Fraction of 8-hour / 28800s day)
-    if effective_start.date() == effective_end.date():
-        seconds_diff = (effective_end - effective_start).total_seconds()
-        return min(seconds_diff / 28800, 1.0)
-
-    # Condition 2: Multi-day span calculation
-    days_diff = (effective_end.date() - effective_start.date()).days + 1
-    return float(days_diff)
+    return _span_days(start, end)
 
 
 def calculate_hours(start_str, end_str):
@@ -121,12 +125,17 @@ def lambda_handler(event, context):
                     has_sheets = True 
 
                     if event_type in ["Annual Leave", "Sickness"]:
-                        # Fixed: Signature now accepts target_year properly
-                        df['days'] = df.apply(calculate_days, axis=1, target_month=month, target_year=year)
-                        total_days = df['days'].sum()
-                        
+                        # Show the full booking length, but only total the days that fall in this month
+                        booking_days = df.apply(calculate_days, axis=1)
+                        month_days = df.apply(calculate_days, axis=1, target_month=month, target_year=year)
+                        df = df.drop(columns=['days'], errors='ignore')
+                        end_pos = df.columns.get_loc('end') + 1
+                        df.insert(end_pos, 'booking_days', booking_days)
+                        df.insert(end_pos + 1, 'days_this_month', month_days)
+                        total_days = round(df['days_this_month'].sum(), 2)
+
                         blank_row = pd.Series({col: "" for col in df.columns})
-                        summary_row = pd.Series({**{col: "" for col in df.columns}, "days": f"Total: {total_days}"})
+                        summary_row = pd.Series({**{col: "" for col in df.columns}, "days_this_month": f"Total: {total_days}"})
                         df = pd.concat([df, blank_row.to_frame().T, summary_row.to_frame().T], ignore_index=True)
                         
                     elif event_type == "Extra Hours":

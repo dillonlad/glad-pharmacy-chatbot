@@ -1,6 +1,14 @@
 import os
+import sys
+from urllib.parse import quote_plus
+
 import pandas as pd
-import mysql.connector
+from sqlalchemy import create_engine, insert, select
+from sqlalchemy.orm import Session
+
+# Run from the repo: use the API's models.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from database.models import Conversations
 
 # CONFIGURATION
 EXCEL_PATH = "C:\\Users\\Dillon\\OneDrive\\Documents\\Patient list.xlsx"  # Update this
@@ -20,17 +28,20 @@ def format_phone_number(raw):
         return None
     return '44' + raw
 
-def phone_exists(cursor, phone_number):
-    query = "SELECT 1 FROM conversations WHERE phone_number = %s LIMIT 1"
-    cursor.execute(query, (phone_number,))
-    return cursor.fetchone() is not None
+def phone_exists(session: Session, phone_number):
+    stmt = select(Conversations.id).where(Conversations.phone_number == phone_number).limit(1)
+    return session.execute(stmt).first() is not None
 
 def main():
     # Read the Excel file skipping the first row (empty)
     df = pd.read_excel(EXCEL_PATH, header=None, skiprows=1)
 
-    conn = mysql.connector.connect(**DB_CONFIG)
-    cursor = conn.cursor()
+    engine = create_engine(
+        "mysql+mysqlconnector://{user}:{password}@{host}:{port}/{database}".format(
+            **{**DB_CONFIG, "user": quote_plus(DB_CONFIG["user"]), "password": quote_plus(DB_CONFIG["password"])}
+        )
+    )
+    session = Session(engine)
 
     for _, row in df.iterrows():
         surname = str(row[0]).strip() if not pd.isna(row[0]) else ''
@@ -46,9 +57,9 @@ def main():
 
         chosen_phone = None
 
-        if phone1 and not phone_exists(cursor, phone1):
+        if phone1 and not phone_exists(session, phone1):
             chosen_phone = phone1
-        elif phone2 and not phone_exists(cursor, phone2):
+        elif phone2 and not phone_exists(session, phone2):
             chosen_phone = phone2
         else:
             print("Skipping")
@@ -57,15 +68,17 @@ def main():
         profile_name = f"{firstname} {surname}".strip()
         display_name = f"{firstname} {surname} {dob}".strip()
 
-        insert_query = """
-        INSERT INTO conversations (phone_number, profile_name, display_name, preference, active)
-        VALUES (%s, %s, %s, %s, %s)
-        """
-        cursor.execute(insert_query, (chosen_phone, profile_name, display_name, 2, 1))
-        conn.commit()
+        session.execute(insert(Conversations).values(
+            phone_number=chosen_phone,
+            profile_name=profile_name,
+            display_name=display_name,
+            preference=2,
+            active=1,
+        ))
+        session.commit()
 
-    cursor.close()
-    conn.close()
+    session.close()
+    engine.dispose()
     print("Import complete.")
 
 if __name__ == "__main__":

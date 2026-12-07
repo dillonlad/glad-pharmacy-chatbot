@@ -2,7 +2,10 @@ from fastapi import APIRouter, Depends
 from auth import verify_token
 from cognito_user import CognitoUser
 import json
-from wp_db_handler import DBHandler
+from sqlalchemy import insert, select
+
+from database import SessionLocal, fetch_one
+from database.models import DashboardSubscriptions
 from routers.subscriptions.data_structures import SubscriptionIn
 from webpush_client import WebpushClient
 
@@ -18,23 +21,24 @@ async def subscribe_device(
     Subscribe a device to push notifs.
     """
 
-    db_handler = user.db_handler
+    db_session = user.db_session
     # Check if the subscription already exists
-    existing_sub = db_handler.fetchone(
-        "SELECT id FROM dashboard_subscriptions WHERE endpoint = '%s'" % (params.endpoint,),
+    existing_sub = fetch_one(
+        db_session,
+        select(DashboardSubscriptions.id).where(DashboardSubscriptions.endpoint == params.endpoint),
     )
 
     if existing_sub:
         return {"success": True, "message": "Already subscribed"}
 
     # Insert new subscription
-    db_handler.execute(
-        """
-        INSERT INTO dashboard_subscriptions (sub, endpoint, p256dh, auth)
-        VALUES ('%s', '%s', '%s', '%s')
-        """ % (user.sub, params.endpoint, params.keys.p256dh, params.keys.auth,),
-    )
-    db_handler.commit()
+    db_session.execute(insert(DashboardSubscriptions).values(
+        sub=user.sub,
+        endpoint=params.endpoint,
+        p256dh=params.keys.p256dh,
+        auth=params.keys.auth,
+    ))
+    db_session.commit()
 
     return {
         "success": True
@@ -43,10 +47,7 @@ async def subscribe_device(
 @router.post("/send-notifs", response_model=dict)
 async def send_notifications():
 
-    db_handler = DBHandler()
-    db_handler.start_session()
-
-    webpush_client = WebpushClient(db_handler)
-    webpush_client.send_push("This is a notif", "from api", "/whatsapp")
-    db_handler.end_session()
+    with SessionLocal() as db_session:
+        webpush_client = WebpushClient(db_session)
+        webpush_client.send_push("This is a notif", "from api", "/whatsapp")
     return {"success": True}

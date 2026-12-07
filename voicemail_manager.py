@@ -1,5 +1,9 @@
 from pydantic_settings import BaseSettings
-from wp_db_handler import DBHandler
+from sqlalchemy import func, insert, select, update
+from sqlalchemy.orm import Session
+
+from database import fetch_all
+from database.models import DashboardSites, VoicemailInboxes, Voicemails
 from s3_client import S3Client, S3Settings
 from email import policy
 from email.parser import BytesParser
@@ -25,31 +29,44 @@ class VoicemailSettings(BaseSettings):
 
 class VoicemailManager:
 
-    def __init__(self, db_handler):
+    def __init__(self, db_session: Session):
 
-        self._db_handler: DBHandler = db_handler
+        self._db_session = db_session
         self._settings = VoicemailSettings()
         s3_settings = S3Settings()
         s3_settings.form_uploads_bucket = "glad-voicemail"
         self._s3_client: S3Client = S3Client(settings=s3_settings)
         self._logger = getLogger("fastapi")
 
+    @staticmethod
+    def _unread_voicemails_select():
+        return (
+            select(
+                DashboardSites.name.label("site_name"),
+                VoicemailInboxes.name.label("inbox_name"),
+                Voicemails.number,
+                Voicemails.filename,
+                Voicemails.presigned_url,
+                Voicemails.expiry,
+                Voicemails.created,
+                Voicemails.id.label("voicemail_id"),
+            )
+            .select_from(DashboardSites)
+            .join(VoicemailInboxes, DashboardSites.id == VoicemailInboxes.site_id)
+            .join(Voicemails, VoicemailInboxes.id == Voicemails.inbox_id)
+            .where(Voicemails.read == 0)
+        )
+
     def get_total_unread_voicemails(self):
-        voicemails = self._db_handler.fetchone("""SELECT COUNT(id) as `count` from `voicemails` where `read`=0""")
-        return voicemails["count"]
+        stmt = select(func.count(Voicemails.id)).where(Voicemails.read == 0)
+        return self._db_session.scalar(stmt)
     
     def regenerate_voicemails(self):
         """
         Regenerate presigned URLs.
         """
 
-        voicemails = self._db_handler.fetchall("""
-                                SELECT sites.name as `site_name`, inboxes.name as `inbox_name`, vmails.number, vmails.filename, vmails.presigned_url, vmails.expiry, vmails.created, vmails.id as `voicemail_id`
-                                FROM dashboard_sites sites
-                                INNER JOIN voicemail_inboxes inboxes ON sites.id = inboxes.site_id
-                                INNER JOIN voicemails vmails on inboxes.id = vmails.inbox_id
-                                WHERE vmails.read = 0
-                                """)
+        voicemails = fetch_all(self._db_session, self._unread_voicemails_select())
         
         unread_voicemails = {}
         current_timestamp = int(datetime.now(tz=utc).timestamp())
@@ -62,8 +79,12 @@ class VoicemailManager:
             presigned_url = self._s3_client.get_form_presigned_url(voicemail["filename"])
             return_voicemail["presigned_url"] = presigned_url
             url_expiry = current_timestamp + self._s3_client.presigned_url_expiry
-            update_sql = "UPDATE voicemails set presigned_url='%s', expiry=%s where id=%s" % (presigned_url, url_expiry, voicemail["voicemail_id"],)
-            self._db_handler.execute(update_sql, True)
+            self._db_session.execute(
+                update(Voicemails)
+                .where(Voicemails.id == voicemail["voicemail_id"])
+                .values(presigned_url=presigned_url, expiry=url_expiry)
+            )
+            self._db_session.commit()
 
             unread_voicemails[voicemail["inbox_name"]].append(return_voicemail)
 
@@ -75,13 +96,7 @@ class VoicemailManager:
         Get all unread voicemails.
         """
 
-        voicemails = self._db_handler.fetchall("""
-                                  SELECT sites.name as `site_name`, inboxes.name as `inbox_name`, vmails.number, vmails.filename, vmails.presigned_url, vmails.expiry, vmails.created, vmails.id as `voicemail_id`
-                                  FROM dashboard_sites sites
-                                  INNER JOIN voicemail_inboxes inboxes ON sites.id = inboxes.site_id
-                                  INNER JOIN voicemails vmails on inboxes.id = vmails.inbox_id
-                                  WHERE vmails.read = 0
-                                  """)
+        voicemails = fetch_all(self._db_session, self._unread_voicemails_select())
         unread_voicemails = {}
 
         for voicemail in voicemails:
@@ -119,17 +134,26 @@ class VoicemailManager:
         Scan for new voicemails in unhandled folder in s3.
         """
 
-        self._db_handler.start_session()
-
         voicemails = self._s3_client.list_all_objects(self._settings.s3_prefix)
         self._logger.debug(voicemails)
 
-        webpush_client = WebpushClient(db_handler=self._db_handler)
+        webpush_client = WebpushClient(db_session=self._db_session)
 
         if len(voicemails) == 0:
+            self._db_session.close()
             return
         
-        inboxes = self._db_handler.fetchall("SELECT sites.name as `site_name`, inboxes.id, inboxes.site_id, inboxes.extension, inboxes.name, inboxes.s3_prefix from voicemail_inboxes inboxes inner join dashboard_sites sites on inboxes.site_id=sites.id")
+        inboxes = fetch_all(self._db_session, (
+            select(
+                DashboardSites.name.label("site_name"),
+                VoicemailInboxes.id,
+                VoicemailInboxes.site_id,
+                VoicemailInboxes.extension,
+                VoicemailInboxes.name,
+                VoicemailInboxes.s3_prefix,
+            )
+            .join(DashboardSites, VoicemailInboxes.site_id == DashboardSites.id)
+        ))
 
         site_voicemails = {
             _inbox["site_name"]: 0
@@ -166,14 +190,19 @@ class VoicemailManager:
                             continue
 
                         site_voicemails[voicemail_inbox["site_name"]] += 1
-                        self._db_handler.execute("INSERT INTO voicemails (inbox_id, number, filename, presigned_url) values (%s, '%s', '%s', '%s')" % (voicemail_inbox["id"], phone_number, attachment_key, presigned_url,))
-                        self._db_handler.commit()
+                        self._db_session.execute(insert(Voicemails).values(
+                            inbox_id=voicemail_inbox["id"],
+                            number=phone_number,
+                            filename=attachment_key,
+                            presigned_url=presigned_url,
+                        ))
+                        self._db_session.commit()
                         self._logger.debug(f"Saved attachment: {filename} to glad-voicemail")
             
             self._s3_client.delete_object(voicemail_key)
 
         if self._settings.silent_push is True:
-            self._db_handler.end_session()
+            self._db_session.close()
             return
         
         for _site in site_voicemails:
@@ -187,4 +216,4 @@ class VoicemailManager:
                 except:
                     self._logger.exception(traceback.format_exc())
 
-        self._db_handler.end_session()
+        self._db_session.close()

@@ -1,6 +1,10 @@
 from fastapi import Depends, APIRouter, HTTPException
 from auth import verify_token
 from calendar_manager import CalendarManager
+from sqlalchemy import delete, insert, select, update
+
+from database import fetch_one, to_utc_naive
+from database.models import Calendar, EventTypes
 from routers.calendar.data_structures import Event, NotesIn, AddEvent
 
 router = APIRouter(prefix="/calendar")
@@ -8,9 +12,9 @@ router = APIRouter(prefix="/calendar")
 @router.get("/", response_model=dict[str, list[Event]])
 async def get_calendar(user = Depends(verify_token)):
 
-    db_handler = user.db_handler
+    db_session = user.db_session
     
-    calendar_manager = CalendarManager(db_handler)
+    calendar_manager = CalendarManager(db_session)
 
     return {
         "events": calendar_manager.get_all_events(user, True, False),
@@ -23,10 +27,12 @@ async def add_event(
     user = Depends(verify_token),
 ):
     
-    db_handler = user.db_handler
+    db_session = user.db_session
     
-    event_type_sql = "select id, description from event_types where name = '%s'" % (params.event_type)
-    event_type = db_handler.fetchone(event_type_sql)
+    event_type = fetch_one(
+        db_session,
+        select(EventTypes.id, EventTypes.description).where(EventTypes.name == params.event_type),
+    )
     if event_type is None:
         raise HTTPException(status_code=404, detail="No matching event type.")
     
@@ -56,16 +62,22 @@ async def add_event(
     if params.title is None:
         title = f"{event_type["description"]} - {user_name}"
     
-    calendar_sql = """insert into calendar (event_type_id, user_sub, site,
-     title, notes, metadata, start, end, days, status, added_by) values (
-     %s, '%s', '%s', '%s', '%s', '%s', '%s', '%s', %s, '%s', '%s')""" % (
-         event_type_id, user_sub, _site, title, params.notes, 
-         params.metadata if params.metadata else '{}', params.start, params.end, params.days, 'Approved', user.sub
-     )
+    db_session.execute(insert(Calendar).values(
+        event_type_id=event_type_id,
+        user_sub=user_sub,
+        site=_site,
+        title=title,
+        notes=params.notes,
+        metadata_=params.metadata if params.metadata else {},
+        start=to_utc_naive(params.start),
+        end=to_utc_naive(params.end),
+        days=params.days,
+        status="Approved",
+        added_by=user.sub,
+    ))
+    db_session.commit()
     
-    db_handler.execute(calendar_sql, commit=True)
-    
-    calendar_manager = CalendarManager(db_handler)
+    calendar_manager = CalendarManager(db_session)
     
     return {
         "events": calendar_manager.get_all_events(user, False, True),
@@ -74,18 +86,20 @@ async def add_event(
 @router.put("/event-notes", response_model=dict[str, list[Event]])
 async def save_notes(event_id: int, params: NotesIn, user = Depends(verify_token)):
 
-    db_handler = user.db_handler
+    db_session = user.db_session
     
-    calendar_manager = CalendarManager(db_handler)
+    calendar_manager = CalendarManager(db_session)
 
-    calendar_sql = "SELECT id, user_sub, added_by from calendar where id=%s" % (event_id,)
-    event = db_handler.fetchone(calendar_sql)
+    event = fetch_one(
+        db_session,
+        select(Calendar.id, Calendar.user_sub, Calendar.added_by).where(Calendar.id == event_id),
+    )
 
     if event is None:
         raise HTTPException(status_code=404, detail="Event does not exist.")
     
-    update_sql = "update calendar set notes = '%s' where id=%s" % (params.notes, event_id,)
-    db_handler.execute(update_sql, True)
+    db_session.execute(update(Calendar).where(Calendar.id == event_id).values(notes=params.notes))
+    db_session.commit()
 
     return {
         "events": calendar_manager.get_all_events(user, False, True),
@@ -94,10 +108,12 @@ async def save_notes(event_id: int, params: NotesIn, user = Depends(verify_token
 @router.delete("/event", response_model=dict[str, list[Event]])
 async def delete_event(event_id: int, user = Depends(verify_token)):
 
-    db_handler = user.db_handler
+    db_session = user.db_session
     
-    calendar_sql = "SELECT id, user_sub, added_by from calendar where id=%s" % (event_id,)
-    event = db_handler.fetchone(calendar_sql)
+    event = fetch_one(
+        db_session,
+        select(Calendar.id, Calendar.user_sub, Calendar.added_by).where(Calendar.id == event_id),
+    )
 
     if event is None:
         raise HTTPException(status_code=404, detail="Event does not exist.")
@@ -113,10 +129,10 @@ async def delete_event(event_id: int, user = Depends(verify_token)):
     if authorised is False:
         raise HTTPException(status_code=403, detail="Not authorized.")
     
-    delete_sql = "delete from calendar where id = %s" % (event_id)
-    db_handler.execute(delete_sql, True)
+    db_session.execute(delete(Calendar).where(Calendar.id == event_id))
+    db_session.commit()
     
-    calendar_manager = CalendarManager(db_handler)
+    calendar_manager = CalendarManager(db_session)
 
     return {
         "events": calendar_manager.get_all_events(user, False, True),

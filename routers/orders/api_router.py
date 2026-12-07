@@ -2,7 +2,6 @@ from fastapi import APIRouter, Depends
 from auth import verify_token
 from paypal_handler import PayPalHandler
 from woocommerce_manager import WoocommerceManager
-from wp_db_handler import DBHandler
 from data_structures import OrderUpdateOut
 from routers.orders.data_structures import CancelOrderIn, MetricsOut
 
@@ -14,8 +13,8 @@ async def get_metrics(user=Depends(verify_token)):
     Get metrics for most popular items.
     """
 
-    db_handler = user.db_handler
-    wc_manager = WoocommerceManager(db_handler)
+    db_session = user.db_session
+    wc_manager = WoocommerceManager(db_session)
     return wc_manager.get_metrics()
 
 
@@ -29,17 +28,15 @@ async def cancel_order(
     Cancel a specific paypal order.
     """
     
-    db_handler = user.db_handler
+    db_session = user.db_session
     paypal_handler = PayPalHandler()
     paypal_handler.start_session()
     paypal_handler.void_auth(transaction_id)
     paypal_handler.close_session()
 
-    wc_manager = WoocommerceManager(db_handler)
-    sql = """select product_id from wp_wc_product_meta_lookup where sku in ({})""".format(",".join(["'{}'".format(str(_item_sku)) for _item_sku in params.out_of_stock_item_skus]))
-    product_ids = db_handler.fetchall(sql)
-    for item_id in product_ids:
-        wc_manager.update_product(item_id["product_id"], stock_status="outofstock")
+    wc_manager = WoocommerceManager(db_session)
+    for product_id in wc_manager.product_ids_for_skus(params.out_of_stock_item_skus):
+        wc_manager.update_product(product_id, stock_status="outofstock")
 
     order_updates = wc_manager.get_orders()
 
@@ -56,13 +53,13 @@ async def complete_order(
     Completes a specific paypal order.
     """
     
-    db_handler = user.db_handler
+    db_session = user.db_session
     paypal_handler = PayPalHandler()
     paypal_handler.start_session()
     paypal_handler.capture_auth(transaction_id)
     paypal_handler.close_session()
 
-    wc_manager = WoocommerceManager(db_handler)
+    wc_manager = WoocommerceManager(db_session)
     order_updates = wc_manager.get_orders()
 
     return {

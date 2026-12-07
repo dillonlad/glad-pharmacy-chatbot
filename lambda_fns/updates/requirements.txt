@@ -1,2 +1,3 @@
 boto3
 pymysql
+SQLAlchemy==2.0.36

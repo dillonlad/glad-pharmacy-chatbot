@@ -1,8 +1,9 @@
 import json
 import boto3
 import os
-import pymysql
-from db_client import get_db_connection
+from sqlalchemy import insert, select, update
+from db_client import get_db_session
+from models import Conversations, Messages
 from kms_client import encrypt_message
 import traceback
 import mimetypes
@@ -31,23 +32,23 @@ def lambda_handler(event, context):
     message = body["changes"][0]["value"]["messages"][0]
     message_type = message.get("type", "text") 
 
-    connection = get_db_connection()
+    session = get_db_session()
     try:
-        with connection.cursor() as cursor:
+        with session:
             # 1️⃣ Check if the phone number exists in `conversations`
-            cursor.execute("SELECT id FROM conversations WHERE phone_number = %s", (phone_number,))
-            conversation = cursor.fetchone()
+            conversation = session.execute(
+                select(Conversations.id).where(Conversations.phone_number == phone_number)
+            ).mappings().first()
 
             new_convo = False
             if not conversation:
                 print("Adding new conversation.")
                 # 2️⃣ If not found, create a new conversation
-                cursor.execute(
-                    "INSERT INTO conversations (phone_number, profile_name) VALUES (%s, %s)",
-                    (phone_number, profile_name)
+                result = session.execute(
+                    insert(Conversations.__table__).values(phone_number=phone_number, profile_name=profile_name)
                 )
-                connection.commit()
-                conversation_id = cursor.lastrowid
+                session.commit()
+                conversation_id = result.inserted_primary_key[0]
                 new_convo = True
             else:
                 print("Using existing conersation.")
@@ -60,12 +61,10 @@ def lambda_handler(event, context):
                 # 3️⃣ Encrypt the message
                 encrypted_message = encrypt_message(message_text)
                 # 4️⃣ Save the message
-                cursor.execute(
-                    "INSERT INTO messages (conversation_id, message) VALUES (%s, %s)",
-                    (conversation_id, encrypted_message)
+                session.execute(
+                    insert(Messages.__table__).values(conversation_id=conversation_id, message=encrypted_message)
                 )
-                connection.commit()
-                connection.close()
+                session.commit()
             
                 # 4️⃣ Handle Media Messages (Images, Videos, Audio, Documents)
             elif message_type in ["image", "video", "document", "audio"]:
@@ -103,26 +102,28 @@ def lambda_handler(event, context):
                 # Construct the S3 URL
                 fp = f"{s3_key}{media_id}{file_extension}"
 
-                metadata = json.dumps({
+                metadata = {
                     "fp": fp
-                })
+                }
 
                 caption = message.get(message_type, {}).get("caption", "")
                 if caption != "":
                     caption = encrypt_message(caption)
 
                 # Save the media URL in the database
-                cursor.execute(
-                    "INSERT INTO messages (conversation_id, type, message, metadata) VALUES (%s, %s, %s, %s)",
-                    (conversation_id, message_type, caption, metadata)
-                )
+                session.execute(insert(Messages.__table__).values(
+                    conversation_id=conversation_id,
+                    type=message_type,
+                    message=caption,
+                    metadata=metadata,
+                ))
 
                 if new_convo is False:
-                    cursor.execute(
-                        "UPDATE conversations set `read`=0 where id = %s", (conversation_id)
+                    session.execute(
+                        update(Conversations).where(Conversations.id == conversation_id).values(read=0)
                     )
 
-                connection.commit()
+                session.commit()
                 
         return {"statusCode": 200, "body": json.dumps({"message": "Message stored successfully"})}
 

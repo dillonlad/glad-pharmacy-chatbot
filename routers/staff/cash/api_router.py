@@ -6,7 +6,11 @@ from auth import verify_token
 from config import get_config
 from components import redis_client
 from secrets_client import SecretsManagerClient
-from wp_db_handler import DBHandler
+from sqlalchemy import insert, select, update
+from sqlalchemy.orm import Session
+
+from database import fetch_all, fetch_one
+from database.models import CashSheets
 from routers.staff.cash.data_structures import CashSheetsOut, CashUpAccess, CashUpAccessRequest, CashUpIn
 from datetime import date
 
@@ -53,16 +57,25 @@ async def cash_sheets(
     if cached_site is None:
         raise HTTPException(status_code=404, detail="No cashup request found")
     
-    db_handler: DBHandler = user.db_handler
+    db_session: Session = user.db_session
     current_date = date.today()
     if end_date > current_date or start_date > current_date or start_date > end_date:
         raise HTTPException(status_code=422, detail="Invalid input date")
 
-    sql = """select cash_sheet_date, z_vat, five_vat, std_vat, total_sales, till_total, petty_cash,
-            card_total, cash_total, cash_error from cash_sheets where site = %s and
-            cash_sheet_date between %s and %s"""
+    stmt = select(
+        CashSheets.cash_sheet_date,
+        CashSheets.z_vat,
+        CashSheets.five_vat,
+        CashSheets.std_vat,
+        CashSheets.total_sales,
+        CashSheets.till_total,
+        CashSheets.petty_cash,
+        CashSheets.card_total,
+        CashSheets.cash_total,
+        CashSheets.cash_error,
+    ).where(CashSheets.site == cached_site, CashSheets.cash_sheet_date.between(start_date, end_date))
 
-    cash_sheet_data = db_handler.fetchall_params(sql, (cached_site, start_date, end_date,),)
+    cash_sheet_data = fetch_all(db_session, stmt)
     cash_sheet_response = CashSheetsOut(
         cash_sheets=cash_sheet_data, 
         total_z_vat=0.0,
@@ -97,61 +110,43 @@ async def cash_up(
     if cached_site is None:
         raise HTTPException(status_code=404, detail="No cashup request found")
 
-    db_handler: DBHandler = user.db_handler
+    db_session: Session = user.db_session
     current_date = date.today()
 
     # 1. Check if a cash sheet already exists for today *for this site*.
     # Scoping by site lets each site submit its own cash up on the same day.
-    check_sql = "SELECT id FROM cash_sheets WHERE cash_sheet_date = %s AND site = %s LIMIT 1"
-    existing_sheet = db_handler.fetchone_params(check_sql, (current_date, cached_site,))
+    existing_sheet = fetch_one(
+        db_session,
+        select(CashSheets.id)
+        .where(CashSheets.cash_sheet_date == current_date, CashSheets.site == cached_site)
+        .limit(1),
+    )
+
+    sheet_values = dict(
+        z_vat=params.z_vat,
+        five_vat=params.five_vat,
+        std_vat=params.std_vat,
+        total_sales=params.total_sales,
+        till_total=params.till_total,
+        petty_cash=params.petty_cash,
+        card_total=params.card_total,
+        cash_total=params.cash_total,
+        cash_error=params.cash_error,
+    )
 
     if existing_sheet:
         # 2. Overwrite (Update) existing record for today
-        cash_sql = """
-                    UPDATE cash_sheets 
-                    SET z_vat = %s, five_vat = %s, std_vat = %s,
-                        total_sales = %s, till_total = %s, 
-                        petty_cash = %s, card_total = %s, cash_total = %s, 
-                        cash_error = %s
-                    WHERE cash_sheet_date = %s AND site = %s
-                   """
-        sql_params = (
-            params.z_vat,
-            params.five_vat,
-            params.std_vat,
-            params.total_sales,
-            params.till_total,
-            params.petty_cash,
-            params.card_total,
-            params.cash_total,
-            params.cash_error,
-            current_date,
-            cached_site,
+        cash_stmt = (
+            update(CashSheets)
+            .where(CashSheets.cash_sheet_date == current_date, CashSheets.site == cached_site)
+            .values(**sheet_values)
         )
     else:
         # 3. Insert new record for today
-        cash_sql = """
-                    INSERT INTO cash_sheets (site, cash_sheet_date, z_vat, five_vat, std_vat,
-                                            total_sales, till_total, 
-                                            petty_cash, card_total, cash_total, 
-                                            cash_error)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                   """
-        sql_params = (
-            cached_site,
-            current_date,
-            params.z_vat,
-            params.five_vat,
-            params.std_vat,
-            params.total_sales,
-            params.till_total,
-            params.petty_cash,
-            params.card_total,
-            params.cash_total,
-            params.cash_error,
-        )
+        cash_stmt = insert(CashSheets).values(site=cached_site, cash_sheet_date=current_date, **sheet_values)
 
-    db_handler.execute_params(cash_sql, sql_params, commit=True)
+    db_session.execute(cash_stmt)
+    db_session.commit()
     
     return {
         "success": True,

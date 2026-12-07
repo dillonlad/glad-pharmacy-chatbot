@@ -6,7 +6,11 @@ from datetime import datetime
 
 from auth import CognitoClient
 from data_structures import CachedEvents
-from wp_db_handler import DBHandler
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
+
+from database import fetch_all
+from database.models import Calendar, EventTypes
 from components import redis_client
 
 class CalendarSettings(BaseSettings):
@@ -17,10 +21,28 @@ class CalendarSettings(BaseSettings):
 
     use_redis: bool = False
 
+# Columns shared by the time-remaining and report queries.
+REPORT_COLUMNS = (
+    Calendar.id,
+    EventTypes.description,
+    Calendar.user_sub,
+    Calendar.site,
+    Calendar.notes,
+    Calendar.start,
+    Calendar.end,
+    Calendar.days,
+    Calendar.status,
+    Calendar.added_by,
+    Calendar.created,
+)
+
+def report_select():
+    return select(*REPORT_COLUMNS).join(EventTypes, EventTypes.id == Calendar.event_type_id)
+
 class CalendarManager:
 
-    def __init__(self, db_handler: DBHandler):
-        self._db_handler = db_handler
+    def __init__(self, db_session: Session):
+        self._db_session = db_session
         self._settings = CalendarSettings()
 
     @staticmethod
@@ -42,11 +64,25 @@ class CalendarManager:
                 cached_events_dm = CachedEvents(**cached_events_dict)
                 return cached_events_dm.events
 
-        sql = "select calendar.id, calendar.notes, calendar.title, calendar.site, calendar.status, calendar.start, calendar.end, event_types.background_colour, event_types.name as `type`, calendar.user_sub, calendar.added_by " \
-          "from calendar inner join event_types on calendar.event_type_id=event_types.id and calendar.status != 'Rejected'" \
-          " and calendar.site in ('all', {})".format(",".join(["'{}'".format(group_name) for group_name in user.groups]))
+        stmt = (
+            select(
+                Calendar.id,
+                Calendar.notes,
+                Calendar.title,
+                Calendar.site,
+                Calendar.status,
+                Calendar.start,
+                Calendar.end,
+                EventTypes.background_colour,
+                EventTypes.name.label("type"),
+                Calendar.user_sub,
+                Calendar.added_by,
+            )
+            .join(EventTypes, Calendar.event_type_id == EventTypes.id)
+            .where(Calendar.status != "Rejected", Calendar.site.in_(["all", *user.groups]))
+        )
 
-        events = self._db_handler.fetchall(sql)
+        events = fetch_all(self._db_session, stmt)
         tz_events = []
         for event in events:
             new_event = event
@@ -65,15 +101,17 @@ class CalendarManager:
     
     def get_time_remaining(self, month_utc, end_utc, user_sub,):
 
-        sql = """
-                select calendar.id, et.description, calendar.user_sub, calendar.site, calendar.notes, calendar.start, calendar.end, calendar.days, calendar.status, calendar.added_by, calendar.created
-                from calendar
-                inner join event_types et on et.id=calendar.event_type_id
-                where (calendar.end between '%s' and '%s' or calendar.start between '%s' and '%s')
-                and calendar.user_sub='%s' and calendar.status='approved' and et.id = 1
-              """ % (month_utc, end_utc, month_utc, end_utc, user_sub,)
-        
-        events = self._db_handler.fetchall(sql)
+        stmt = report_select().where(
+            or_(
+                Calendar.end.between(month_utc.replace(tzinfo=None), end_utc.replace(tzinfo=None)),
+                Calendar.start.between(month_utc.replace(tzinfo=None), end_utc.replace(tzinfo=None)),
+            ),
+            Calendar.user_sub == user_sub,
+            Calendar.status == "approved",
+            EventTypes.id == 1,
+        )
+
+        events = fetch_all(self._db_session, stmt)
         total_days = 0
         remaining_hours = 0
         for event in events:
@@ -162,19 +200,24 @@ class CalendarManager:
 
         tz = pytz.timezone('Europe/London')
 
-        month_start_dt = datetime(year, month, 1, 0, 0, tzinfo=tz)
+        # Month boundaries in UK local time, converted to UTC to match how
+        # calendar.start / calendar.end are stored. tz.localize is required:
+        # passing a pytz zone as tzinfo= gives the wrong (LMT) offset.
+        next_year, next_month = (year + 1, 1) if month == 12 else (year, month + 1)
+        month_start_utc = tz.localize(datetime(year, month, 1)).astimezone(pytz.UTC)
+        next_month_start_utc = tz.localize(datetime(next_year, next_month, 1)).astimezone(pytz.UTC)
 
-        # repeat sql query for month
-        month_utc = month_start_dt.astimezone(pytz.UTC)
+        # Any booking that overlaps the month: starts before the month ends and
+        # ends after it starts. Catches bookings crossing a year boundary and
+        # bookings spanning three or more months.
+        # calendar.start / calendar.end are naive UTC, so compare with naive UTC values.
+        stmt = report_select().where(
+            Calendar.start < next_month_start_utc.replace(tzinfo=None),
+            Calendar.end >= month_start_utc.replace(tzinfo=None),
+            Calendar.status != "Rejected",
+        )
 
-        sql = """
-                select calendar.id, et.description, calendar.user_sub, calendar.site, calendar.notes, calendar.start, calendar.end, calendar.days, calendar.status, calendar.added_by, calendar.created
-                from calendar
-                inner join event_types et on et.id=calendar.event_type_id
-                where (month(calendar.end)=%s or month(calendar.start) = %s) and year(calendar.end) = %s
-              """ % (month, month, year)
-        
-        events = self._db_handler.fetchall(sql)
+        events = fetch_all(self._db_session, stmt)
 
         all_users = cognito_client.list_users()
 
@@ -201,15 +244,12 @@ class CalendarManager:
         month_utc = month_start_dt.astimezone(pytz.UTC)
         end_utc = month_end_dt.astimezone(pytz.UTC)
 
-        sql = """
-                select calendar.id, et.description, calendar.user_sub, calendar.site, calendar.notes, calendar.start, calendar.end, calendar.days, calendar.status, calendar.added_by, calendar.created
-                from calendar
-                inner join event_types et on et.id=calendar.event_type_id
-                where calendar.end >= '%s'
-                and calendar.end < '%s'
-              """ % (month_utc, end_utc,)
-        
-        events = self._db_handler.fetchall(sql)
+        stmt = report_select().where(
+            Calendar.end >= month_utc.replace(tzinfo=None),
+            Calendar.end < end_utc.replace(tzinfo=None),
+        )
+
+        events = fetch_all(self._db_session, stmt)
 
         all_users = cognito_client.list_users()
 

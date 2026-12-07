@@ -67,4 +67,4 @@ class SQSClient:
                 self._logger.error(f"Error fetching messages from SQS: {str(e)}")
                 break
 
-        self._whatsapp_client._db_handler.end_session()
+        self._whatsapp_client._db_session.close()

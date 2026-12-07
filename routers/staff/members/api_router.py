@@ -15,8 +15,8 @@ async def get_staff_members(
     user=Depends(verify_token)
 ):
     
-    db_handler = user.db_handler
-    calendar_manager = CalendarManager(db_handler)
+    db_session = user.db_session
+    calendar_manager = CalendarManager(db_session)
 
     current_dt = datetime.now(tz=pytz.utc)
 
@@ -83,8 +83,8 @@ async def get_al_remaining(
     if not user.is_admin:
         raise HTTPException(status_code=403, detail="Not authorised.")
     
-    db_handler = user.db_handler
-    calendar_manager = CalendarManager(db_handler)
+    db_session = user.db_session
+    calendar_manager = CalendarManager(db_session)
 
     current_dt = datetime.now(tz=pytz.utc)
 

@@ -1,105 +1,80 @@
-from fastapi import APIRouter, Depends
-from datetime import datetime
-from pytz import utc
-from sqlalchemy import insert, select, update
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from database import fetch_all
-from database.models import FormEntryPresignedUrls, WpFormEntries
+from database.models import ContactForms, PrescriptionSignups
 from auth import verify_token
-from s3_client import S3Client
-from routers.forms.data_structures import FormEntryOut, FormType
+from routers.forms.data_structures import ContactFormsOut, FormType, PrescriptionSignupsOut
 
 router = APIRouter(prefix="/forms")
 
-def get_forms(db_session: Session, form_type: FormType):
-
-    # Get latest form entried from website
-    current_timestamp = int(datetime.now(tz=utc).timestamp())
-    stmt = (
-        select(
-            WpFormEntries.id,
-            WpFormEntries.form_name,
-            WpFormEntries.file_path,
-            WpFormEntries.metadata_.label("metadata"),
-            FormEntryPresignedUrls.presigned_url,
-            FormEntryPresignedUrls.expiry,
-        )
-        .outerjoin(FormEntryPresignedUrls, WpFormEntries.id == FormEntryPresignedUrls.form_entry_id)
-        .where(WpFormEntries.viewed == 0, WpFormEntries.form_name == form_type.value)
-    )
-    form_entries = fetch_all(db_session, stmt)
-    s3_client = S3Client()
-    form_entry_updates = []
-    commit = False
-    for _form_entry in form_entries:
-        form_entry_update = _form_entry
-        if _form_entry["presigned_url"]  is not None:
-            if current_timestamp < _form_entry["expiry"]:
-                form_entry_update["presigned_url"] = _form_entry["presigned_url"]
-            else:
-                presigned_url = s3_client.get_form_presigned_url(_form_entry["file_path"])
-                form_entry_update["presigned_url"] = presigned_url
-                db_session.execute(
-                    update(FormEntryPresignedUrls)
-                    .where(FormEntryPresignedUrls.form_entry_id == _form_entry["id"])
-                    .values(presigned_url=presigned_url)
-                )
-                commit = True
-        else:
-            presigned_url = s3_client.get_form_presigned_url(_form_entry["file_path"])
-            form_entry_update["presigned_url"] = presigned_url
-            url_expiry = current_timestamp + s3_client.presigned_url_expiry
-            db_session.execute(insert(FormEntryPresignedUrls).values(
-                form_entry_id=_form_entry["id"],
-                presigned_url=presigned_url,
-                expiry=url_expiry,
-            ))
-            commit = True
-
-        # The JSON column comes back already decoded.
-        form_entry_updates.append(form_entry_update)
-
-    if commit is True:
-        db_session.commit()
-
-    return form_entry_updates
+# Website forms. Each type has its own table, filled by the website router (POST /website/...):
+# repeat prescription sign-ups in prescription_signups, contact forms in contact_forms.
+# They used to be WordPress form entries in wp_form_entries.
 
 
-@router.get("/{form_type}/updates", response_model=dict[str, list[FormEntryOut]])
-async def get_form_updates(
-    form_type: FormType, 
-    user=Depends(verify_token),
-):
-    """
-    Get the latest unread forms.
-    """
+def get_unseen(db_session: Session, model) -> list:
+    """Unseen entries of one form table, oldest first so staff work through them in order."""
+    stmt = select(model).where(model.seen.is_(False)).order_by(model.created.asc(), model.id.asc())
+    return list(db_session.scalars(stmt).all())
 
-    db_session = user.db_session
-    form_entry_updates = get_forms(db_session, form_type)
 
-    return {
-        "forms": form_entry_updates
-    }
-
-@router.post("/{form_type}/mark-read")
-async def mark_form_read(
-    form_type: FormType,
-    form_id: int,
-    user=Depends(verify_token),
-):
-    """
-    Mark a form as 'read' so it's no longer an update.
-    """
-    
-    db_session = user.db_session
-    form_entry_updates = get_forms(db_session, form_type)
-
-    db_session.execute(update(WpFormEntries).where(WpFormEntries.id == form_id).values(viewed=1))
+def mark_seen(db_session: Session, model, form_id: int, not_found: str) -> None:
+    result = db_session.execute(update(model).where(model.id == form_id).values(seen=True))
+    if result.rowcount == 0:
+        raise HTTPException(status_code=404, detail=not_found)
     db_session.commit()
 
-    form_entry_updates = [_entry for _entry in form_entry_updates if _entry["id"] != form_id]
 
-    return {
-        "forms": form_entry_updates
-    }
+# Repeat prescription sign-ups --------------------------------------------------------------
+
+@router.get(f"/{FormType.REPEATS.value}/updates", response_model=PrescriptionSignupsOut)
+async def get_prescription_signups(user=Depends(verify_token)):
+    """
+    Get the unseen repeat prescription sign-ups, with every detail the patient gave.
+    """
+
+    return PrescriptionSignupsOut.model_validate(
+        {"forms": get_unseen(user.db_session, PrescriptionSignups)}, from_attributes=True
+    )
+
+
+@router.post(f"/{FormType.REPEATS.value}/mark-read", response_model=PrescriptionSignupsOut)
+async def mark_prescription_signup_read(form_id: int, user=Depends(verify_token)):
+    """
+    Mark a repeat prescription sign-up as seen, then return the sign-ups still unseen.
+    """
+
+    db_session = user.db_session
+    mark_seen(db_session, PrescriptionSignups, form_id, "Sign-up not found.")
+
+    return PrescriptionSignupsOut.model_validate(
+        {"forms": get_unseen(db_session, PrescriptionSignups)}, from_attributes=True
+    )
+
+
+# Contact forms -----------------------------------------------------------------------------
+
+@router.get(f"/{FormType.CONTACT.value}/updates", response_model=ContactFormsOut)
+async def get_contact_forms(user=Depends(verify_token)):
+    """
+    Get the unseen contact form submissions, with the full message.
+    """
+
+    return ContactFormsOut.model_validate(
+        {"forms": get_unseen(user.db_session, ContactForms)}, from_attributes=True
+    )
+
+
+@router.post(f"/{FormType.CONTACT.value}/mark-read", response_model=ContactFormsOut)
+async def mark_contact_form_read(form_id: int, user=Depends(verify_token)):
+    """
+    Mark a contact form submission as seen, then return the submissions still unseen.
+    """
+
+    db_session = user.db_session
+    mark_seen(db_session, ContactForms, form_id, "Contact form not found.")
+
+    return ContactFormsOut.model_validate(
+        {"forms": get_unseen(db_session, ContactForms)}, from_attributes=True
+    )

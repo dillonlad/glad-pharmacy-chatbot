@@ -8,7 +8,29 @@ EMAIL_PATTERN = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
 PHONE_PATTERN = r"^\+?[0-9 ()\-]{7,20}$"
 
 
-class ContactFormIn(BaseModel):
+class SpamCheckFields(BaseModel):
+    """
+    Anti-spam fields the website adds to every form. Never stored.
+
+    website: a honeypot input hidden from people; bots that fill every field fill it in.
+    elapsed_ms: milliseconds between the person first focusing the form and submitting it.
+    """
+
+    website: Optional[str] = Field(default=None, max_length=500)
+    elapsed_ms: Optional[int] = Field(default=None, ge=0)
+
+    def spam_reason(self, min_seconds: float) -> Optional[str]:
+        """Why this looks like a bot, or None if it looks human."""
+        if self.website and self.website.strip():
+            return "honeypot"
+        if self.elapsed_ms is None:
+            return "no timing"
+        if self.elapsed_ms < min_seconds * 1000:
+            return "too fast"
+        return None
+
+
+class ContactFormIn(SpamCheckFields):
     """
     A contact form submission from the website. Name is required, plus an email address or a phone
     number (or both). Blank strings count as missing.
@@ -68,7 +90,7 @@ def nhs_number_is_valid(number: str) -> bool:
     return check != 10 and check == int(number[9])
 
 
-class PrescriptionSignupIn(BaseModel):
+class PrescriptionSignupIn(SpamCheckFields):
     """
     A sign-up for the free repeat prescription collection and delivery service.
     Mirrors the old gladpharmacy.co.uk form, with the address made UK-only and required for delivery.

@@ -2,8 +2,7 @@ from fastapi import APIRouter, Depends
 from auth import verify_token
 from sqlalchemy import func, select
 
-from database import fetch_all
-from database.models import WpFormEntries
+from database.models import ContactForms, PrescriptionSignups
 from woocommerce_manager import WoocommerceManager
 from whatsapp_client import WhatsAppClient
 from voicemail_manager import VoicemailManager
@@ -30,14 +29,12 @@ async def get_updates(user=Depends(verify_token)):
     voicemail_manager = VoicemailManager(db_session)
     number_of_unread_voicemails = voicemail_manager.get_total_unread_voicemails()
     
-    stmt = (
-        select(WpFormEntries.form_name, func.count(WpFormEntries.id).label("unread_entries"))
-        .where(WpFormEntries.viewed == 0)
-        .group_by(WpFormEntries.form_name)
-    )
-    unread_forms = fetch_all(db_session, stmt)
-    repeats = next((_form_count["unread_entries"] for _form_count in unread_forms if _form_count["form_name"] == "repeat-prescription-sign-up"), 0)
-    contact_forms = next((_form_count["unread_entries"] for _form_count in unread_forms if _form_count["form_name"] == "contact-form"), 0)
+    repeats = db_session.scalar(
+        select(func.count(PrescriptionSignups.id)).where(PrescriptionSignups.seen.is_(False))
+    ) or 0
+    contact_forms = db_session.scalar(
+        select(func.count(ContactForms.id)).where(ContactForms.seen.is_(False))
+    ) or 0
     
     return UpdatesOut(
         orders=orders_out, 

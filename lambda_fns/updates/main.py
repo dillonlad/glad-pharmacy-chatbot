@@ -5,9 +5,10 @@ from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session, aliased
 from db_client import get_db_session
 from models import (
+    ContactForms,
     Conversations,
+    PrescriptionSignups,
     Voicemails,
-    WpFormEntries,
     WpWcOrderAddresses,
     WpWcOrders,
     WpWcProductMetaLookup,
@@ -24,13 +25,13 @@ def fetch_all(session: Session, stmt):
     return [dict(row) for row in session.execute(stmt).mappings().all()]
 
 def get_forms(session: Session):
-    unread_forms = fetch_all(session, (
-        select(WpFormEntries.form_name, func.count(WpFormEntries.id).label("unread_entries"))
-        .where(WpFormEntries.viewed == 0)
-        .group_by(WpFormEntries.form_name)
-    ))
-    repeats = next((_form_count["unread_entries"] for _form_count in unread_forms if _form_count["form_name"] == "repeat-prescription-sign-up"), 0)
-    contact_forms = next((_form_count["unread_entries"] for _form_count in unread_forms if _form_count["form_name"] == "contact-form"), 0)
+    # Website forms live in their own tables (prescription_signups, contact_forms), not wp_form_entries.
+    repeats = session.scalar(
+        select(func.count(PrescriptionSignups.id)).where(PrescriptionSignups.seen.is_(False))
+    ) or 0
+    contact_forms = session.scalar(
+        select(func.count(ContactForms.id)).where(ContactForms.seen.is_(False))
+    ) or 0
     return repeats, contact_forms
         
 

@@ -1,4 +1,5 @@
 import secrets
+from logging import getLogger
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -8,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from database.models import ContactForms, PrescriptionSignups
-from routers.website.data_structures import ContactFormIn, PrescriptionSignupIn, StatusOut
+from routers.website.data_structures import ContactFormIn, PrescriptionSignupIn, SpamCheckFields, StatusOut
 
 
 class WebsiteSettings(BaseSettings):
@@ -38,13 +39,30 @@ def verify_website_key(api_key: Optional[str] = Depends(website_key_header)):
 
 router = APIRouter(prefix="/website", dependencies=[Depends(verify_website_key)])
 
+logger = getLogger("fastapi")
+
+# Fastest plausible time from opening each form to sending it. Anything quicker is a bot.
+CONTACT_MIN_SECONDS = 3
+SIGNUP_MIN_SECONDS = 10
+
+
+def is_spam(params: SpamCheckFields, min_seconds: float, form: str) -> bool:
+    """Logs and reports likely bot submissions. Callers still answer "ok" so bots learn nothing."""
+    reason = params.spam_reason(min_seconds)
+    if reason:
+        logger.info("Dropped likely spam on /website/%s (%s)", form, reason)
+    return reason is not None
+
 
 @router.post("/contact", response_model=StatusOut)
 async def submit_contact_form(params: ContactFormIn, db_session: Session = Depends(get_db)):
     """
     Receives a contact form submission from the website and stores it in contact_forms
-    (unseen, timestamped by the database).
+    (unseen, timestamped by the database). Likely spam is dropped without saving.
     """
+
+    if is_spam(params, CONTACT_MIN_SECONDS, "contact"):
+        return StatusOut(status="ok")
 
     db_session.add(ContactForms(
         name=params.name,
@@ -61,10 +79,13 @@ async def submit_contact_form(params: ContactFormIn, db_session: Session = Depen
 async def submit_prescription_signup(params: PrescriptionSignupIn, db_session: Session = Depends(get_db)):
     """
     Receives a sign-up for the free repeat prescription collection and delivery service and stores
-    it in prescription_signups (unseen, timestamped by the database).
+    it in prescription_signups (unseen, timestamped by the database). Likely spam is dropped without saving.
     """
 
-    db_session.add(PrescriptionSignups(**params.model_dump()))
+    if is_spam(params, SIGNUP_MIN_SECONDS, "prescription-signup"):
+        return StatusOut(status="ok")
+
+    db_session.add(PrescriptionSignups(**params.model_dump(exclude=set(SpamCheckFields.model_fields))))
     db_session.commit()
 
     return StatusOut(status="ok")

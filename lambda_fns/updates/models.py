@@ -1,5 +1,5 @@
 """
-SQLAlchemy models for the tables this Lambda uses: Conversations, Voicemails, WpFormEntries, WpWcOrders, WpWcOrderAddresses, WpWoocommerceOrderItems, WpWoocommerceOrderItemmeta, WpWcProductMetaLookup.
+SQLAlchemy models for the tables this Lambda uses: ContactForms, Conversations, PrescriptionSignups, Voicemails, WpFormEntries, WpWcOrders, WpWcOrderAddresses, WpWoocommerceOrderItems, WpWoocommerceOrderItemmeta, WpWcProductMetaLookup.
 
 Copied from the API's database/models.py (the full schema, generated from the live database)
 because this Lambda is built from its own folder and can't import that package.
@@ -9,7 +9,7 @@ JSON `metadata` columns are mapped as `metadata_`: pass and receive dicts, None 
 """
 from typing import List, Optional
 
-from sqlalchemy import BINARY, BigInteger, CHAR, DECIMAL, Date, DateTime, Double, Enum, Float, ForeignKeyConstraint, Index, Integer, JSON, LargeBinary, SmallInteger, String, TIMESTAMP, Text, VARBINARY, text
+from sqlalchemy import BINARY, BigInteger, Boolean, CHAR, DECIMAL, Date, DateTime, Double, Enum, Float, ForeignKeyConstraint, Index, Integer, JSON, LargeBinary, SmallInteger, String, TIMESTAMP, Text, VARBINARY, text
 from sqlalchemy.dialects.mysql import BIGINT, DOUBLE, FLOAT, INTEGER, LONGBLOB, LONGTEXT, MEDIUMINT, MEDIUMTEXT, SMALLINT, TINYBLOB, TINYINT, TINYTEXT
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 import datetime
@@ -17,6 +17,16 @@ import decimal
 
 class Base(DeclarativeBase):
     pass
+
+
+class ContactForms(Base):
+    """Contact form submissions from the website. Only the columns this Lambda counts on."""
+
+    __tablename__ = 'contact_forms'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seen: Mapped[bool] = mapped_column(Boolean, server_default=text('0'))
+    created: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
 
 
 class Conversations(Base):
@@ -50,6 +60,16 @@ class Voicemails(Base):
     filename: Mapped[Optional[str]] = mapped_column(String(100, 'utf8mb4_general_ci'))
     presigned_url: Mapped[Optional[str]] = mapped_column(String(5000, 'utf8mb4_general_ci'))
     expiry: Mapped[Optional[int]] = mapped_column(Integer)
+
+
+class PrescriptionSignups(Base):
+    """Repeat prescription sign-ups from the website. Only the columns this Lambda counts on."""
+
+    __tablename__ = 'prescription_signups'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    seen: Mapped[bool] = mapped_column(Boolean, server_default=text('0'))
+    created: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
 
 
 class WpFormEntries(Base):

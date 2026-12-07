@@ -81,7 +81,7 @@ class PrescriptionSignups(Base):
     county: Mapped[Optional[str]] = mapped_column(String(100))
     postcode: Mapped[Optional[str]] = mapped_column(String(10))
     # Preferences
-    order_method: Mapped[str] = mapped_column(String(20))  # nhs_app | telephone
+    order_method: Mapped[str] = mapped_column(String(20))  # nhs_app | telephone; automatic on sign-ups imported from the old WordPress form
     fulfilment: Mapped[str] = mapped_column(String(20))  # delivery | collection
     notify_by: Mapped[Optional[str]] = mapped_column(String(20))  # whatsapp | phone | text | email
     seen: Mapped[bool] = mapped_column(Boolean, server_default=text('0'))

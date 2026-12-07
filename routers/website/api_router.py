@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from database import get_db
 from database.models import ContactForms, PrescriptionSignups
 from routers.website.data_structures import ContactFormIn, PrescriptionSignupIn, SpamCheckFields, StatusOut
+from routers.website.shop.api_router import router as shop_router
 
 
 class WebsiteSettings(BaseSettings):
@@ -38,6 +39,7 @@ def verify_website_key(api_key: Optional[str] = Depends(website_key_header)):
 
 
 router = APIRouter(prefix="/website", dependencies=[Depends(verify_website_key)])
+router.include_router(shop_router)
 
 logger = getLogger("fastapi")
 

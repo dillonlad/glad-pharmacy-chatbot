@@ -16,11 +16,12 @@ the production database.
 """
 from typing import List, Optional
 
-from sqlalchemy import BINARY, BigInteger, Boolean, CHAR, DECIMAL, Date, DateTime, Double, Enum, Float, ForeignKeyConstraint, Index, Integer, JSON, LargeBinary, SmallInteger, String, TIMESTAMP, Text, VARBINARY, text
+from sqlalchemy import BINARY, BigInteger, Boolean, CHAR, CheckConstraint, DECIMAL, Date, DateTime, Double, Enum, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, LargeBinary, SmallInteger, String, TIMESTAMP, Text, VARBINARY, text
 from sqlalchemy.dialects.mysql import BIGINT, DOUBLE, FLOAT, INTEGER, LONGBLOB, LONGTEXT, MEDIUMINT, MEDIUMTEXT, SMALLINT, TINYBLOB, TINYINT, TINYTEXT
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 import datetime
 import decimal
+import enum
 
 class Base(DeclarativeBase):
     pass
@@ -86,6 +87,415 @@ class PrescriptionSignups(Base):
     notify_by: Mapped[Optional[str]] = mapped_column(String(20))  # whatsapp | phone | text | email
     seen: Mapped[bool] = mapped_column(Boolean, server_default=text('0'))
     created: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
+
+
+# ---------------------------------------------------------------------------------------------
+# Shop (website e-commerce). Added by hand, not generated; created by
+# migrations/2026-12-07_create_shop_tables.sql, 2026-12-07_shop_additions.sql and
+# 2026-12-07_shop_categories_images.sql, in that order.
+# InnoDB, so the foreign keys are enforced.
+#
+# Money is DECIMAL(10, 2) in GBP: read and write decimal.Decimal, never float. Prices include VAT.
+# Discounts are percentages (12.50 means 12.5% off).
+# Staff columns (approved_by, order_events.actor) hold the Cognito username.
+# Enum columns are VARCHARs validated in Python (native_enum=False), so adding a value to the
+# Python enum doesn't need a migration.
+# DATETIME columns hold naive UTC (see database.session.to_utc_naive).
+# ---------------------------------------------------------------------------------------------
+
+_SHOP_TABLE_ARGS = {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4', 'mysql_collate': 'utf8mb4_general_ci'}
+
+
+class StockStatus(str, enum.Enum):
+    IN_STOCK = 'IN_STOCK'
+    OUT_OF_STOCK = 'OUT_OF_STOCK'
+    DISCONTINUED = 'DISCONTINUED'
+
+
+class OrderStatus(str, enum.Enum):
+    """
+    Lifecycle of a PayPal authorize/void order:
+    PENDING (order created, customer hasn't approved in PayPal yet) -> AUTHORISED (funds held)
+    -> CAPTURED (stock picked, money taken) -> DISPATCHED / READY_FOR_COLLECTION -> COMPLETED.
+    A held authorisation that won't be fulfilled is VOIDED (no fee). REFUNDED is only for an order
+    already CAPTURED. CANCELLED is a PENDING order the customer abandoned. EXPIRED is an
+    authorisation PayPal let lapse (29 days) before it was captured.
+    """
+    PENDING = 'PENDING'
+    AUTHORISED = 'AUTHORISED'
+    CAPTURED = 'CAPTURED'
+    DISPATCHED = 'DISPATCHED'
+    READY_FOR_COLLECTION = 'READY_FOR_COLLECTION'
+    COMPLETED = 'COMPLETED'
+    VOIDED = 'VOIDED'
+    REFUNDED = 'REFUNDED'
+    CANCELLED = 'CANCELLED'
+    EXPIRED = 'EXPIRED'
+
+
+class Fulfilment(str, enum.Enum):
+    DELIVERY = 'DELIVERY'
+    COLLECTION = 'COLLECTION'
+
+
+class Branch(str, enum.Enum):
+    """Lowercase to match prescription_signups.branch."""
+    LOWDHAM = 'lowdham'
+    CALVERTON = 'calverton'
+
+
+class ProductTags(Base):
+    """Link table: which SEO tags a product has (many-to-many)."""
+
+    __tablename__ = 'product_tags'
+    __table_args__ = (
+        Index('product_tags_tag', 'tag_id'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    product_id: Mapped[int] = mapped_column(Integer, ForeignKey('products.id', ondelete='CASCADE'), primary_key=True)
+    tag_id: Mapped[int] = mapped_column(Integer, ForeignKey('tags.id', ondelete='CASCADE'), primary_key=True)
+
+
+class Tags(Base):
+    """
+    Free-form SEO tags (e.g. "hay fever", "travel size"), finer-grained than categories. Each tag
+    can have its own landing page at /tags/<slug>, with description as its intro text.
+    """
+
+    __tablename__ = 'tags'
+    __table_args__ = (
+        Index('tags_name', 'name', unique=True),
+        Index('tags_slug', 'slug', unique=True),
+        _SHOP_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    slug: Mapped[str] = mapped_column(String(100))
+    description: Mapped[Optional[str]] = mapped_column(Text)
+
+    products: Mapped[List['Products']] = relationship('Products', secondary='product_tags', back_populates='tags')
+
+
+class ProductImages(Base):
+    """
+    Product photos: a full public URL, usually in the glad-product-images S3 bucket named
+    <barcode>.jpg. The lowest sort_order is the main image.
+    """
+
+    __tablename__ = 'product_images'
+    __table_args__ = (
+        Index('product_images_product_order', 'product_id', 'sort_order'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    product_id: Mapped[int] = mapped_column(Integer, ForeignKey('products.id', ondelete='CASCADE'))
+    url: Mapped[str] = mapped_column(String(500))
+    alt_text: Mapped[Optional[str]] = mapped_column(String(255))  # for accessibility and image SEO
+    sort_order: Mapped[int] = mapped_column(Integer, server_default=text('0'))
+    created: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
+
+    product: Mapped['Products'] = relationship('Products', back_populates='images')
+
+
+class ProductCategories(Base):
+    """Link table: which categories a product is in (many-to-many)."""
+
+    __tablename__ = 'product_categories'
+    __table_args__ = (
+        Index('product_categories_category', 'category_id'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    product_id: Mapped[int] = mapped_column(Integer, ForeignKey('products.id', ondelete='CASCADE'), primary_key=True)
+    category_id: Mapped[int] = mapped_column(Integer, ForeignKey('categories.id', ondelete='CASCADE'), primary_key=True)
+
+
+class SaleItems(Base):
+    """Link table: which products a sale applies to (many-to-many)."""
+
+    __tablename__ = 'sale_items'
+    __table_args__ = (
+        Index('sale_items_product', 'product_id'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    sale_id: Mapped[int] = mapped_column(Integer, ForeignKey('sales.id', ondelete='CASCADE'), primary_key=True)
+    product_id: Mapped[int] = mapped_column(Integer, ForeignKey('products.id', ondelete='CASCADE'), primary_key=True)
+
+
+class Products(Base):
+    """
+    Shop products. trade_price is what we pay the wholesaler (admin only, never sent to the
+    website); sale_price is the normal retail price, including VAT, before any sale or coupon.
+    Products that have been ordered can't be deleted (order_items restricts it): set stock to
+    DISCONTINUED and visible to false instead.
+
+    stock_quantity is the units on hand. The API keeps `stock` in step with it: when it reaches 0,
+    an IN_STOCK product becomes OUT_OF_STOCK, and back again when it's restocked (DISCONTINUED is
+    only ever set by an admin). Decrement it with a guarded UPDATE
+    (... SET stock_quantity = stock_quantity - :n WHERE id = :id AND stock_quantity >= :n) and
+    check rowcount, so two checkouts can't oversell the last unit.
+
+    pharmacy_only marks P medicines: an order containing one needs a pharmacist's approval before
+    it's captured. max_per_order caps the quantity per order (e.g. paracetamol pack limits);
+    NULL means no limit.
+    """
+
+    __tablename__ = 'products'
+    __table_args__ = (
+        Index('products_slug', 'slug', unique=True),
+        Index('products_barcode', 'barcode', unique=True),
+        Index('products_pipcode', 'pipcode'),  # not unique: a repackaged product keeps its PIP code under a new barcode
+        Index('products_visible_stock', 'visible', 'stock'),
+        Index('products_search', 'name', 'description', mysql_prefix='FULLTEXT'),  # MATCH(name, description) AGAINST (...)
+        CheckConstraint('stock_quantity >= 0', name='products_stock_quantity_non_negative'),
+        CheckConstraint('vat_rate IN (0, 5, 20)', name='products_vat_rate_uk'),
+        CheckConstraint('max_per_order IS NULL OR max_per_order > 0', name='products_max_per_order_positive'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(255))
+    slug: Mapped[str] = mapped_column(String(255))  # URL: /products/<slug>
+    description: Mapped[Optional[str]] = mapped_column(Text)
+    trade_price: Mapped[Optional[decimal.Decimal]] = mapped_column(DECIMAL(10, 2))
+    sale_price: Mapped[decimal.Decimal] = mapped_column(DECIMAL(10, 2))
+    vat_rate: Mapped[decimal.Decimal] = mapped_column(DECIMAL(5, 2), server_default=text('20.00'))  # percent: 0, 5 or 20
+    stock: Mapped[StockStatus] = mapped_column(
+        Enum(StockStatus, native_enum=False, length=20), server_default=text("'IN_STOCK'")
+    )
+    stock_quantity: Mapped[int] = mapped_column(Integer, server_default=text('0'))
+    visible: Mapped[bool] = mapped_column(Boolean, server_default=text('0'))  # hidden until an admin publishes it
+    demo: Mapped[bool] = mapped_column(Boolean, server_default=text('0'))  # WooCommerce theme demo content, not a real product
+    pharmacy_only: Mapped[bool] = mapped_column(Boolean, server_default=text('0'))  # P medicine
+    max_per_order: Mapped[Optional[int]] = mapped_column(Integer)
+    barcode: Mapped[Optional[str]] = mapped_column(String(32))  # EAN-13 / UPC
+    pipcode: Mapped[Optional[str]] = mapped_column(String(7))  # 7-digit PIP code
+    created: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
+    updated: Mapped[datetime.datetime] = mapped_column(
+        TIMESTAMP, server_default=text('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP')
+    )
+
+    categories: Mapped[List['Categories']] = relationship(
+        'Categories', secondary='product_categories', back_populates='products'
+    )
+    tags: Mapped[List['Tags']] = relationship('Tags', secondary='product_tags', back_populates='products')
+    sales: Mapped[List['Sales']] = relationship('Sales', secondary='sale_items', back_populates='products')
+    images: Mapped[List['ProductImages']] = relationship(
+        'ProductImages', back_populates='product', order_by='ProductImages.sort_order',
+        cascade='all, delete-orphan',
+    )
+
+
+class Categories(Base):
+    """
+    Two-level category tree: departments (parent_id NULL, e.g. Medicines) and their
+    subcategories (e.g. Medicines > Pain Relief). A product in a subcategory is also linked to
+    its department, so listing a department is a plain join with no tree walk.
+    sort_order orders the menu within a level (lowest first).
+    """
+
+    __tablename__ = 'categories'
+    __table_args__ = (
+        Index('categories_name', 'name', unique=True),
+        Index('categories_slug', 'slug', unique=True),
+        Index('categories_parent_order', 'parent_id', 'sort_order'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    parent_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey('categories.id', ondelete='SET NULL'))
+    name: Mapped[str] = mapped_column(String(100))
+    slug: Mapped[str] = mapped_column(String(100))  # URL: /categories/<slug>
+    description: Mapped[Optional[str]] = mapped_column(Text)
+    sort_order: Mapped[int] = mapped_column(Integer, server_default=text('0'))
+
+    parent: Mapped[Optional['Categories']] = relationship('Categories', remote_side='Categories.id', back_populates='children')
+    children: Mapped[List['Categories']] = relationship(
+        'Categories', back_populates='parent', order_by='Categories.sort_order'
+    )
+    products: Mapped[List['Products']] = relationship(
+        'Products', secondary='product_categories', back_populates='categories'
+    )
+
+
+class Sales(Base):
+    """A time-limited percentage discount on the products linked through sale_items."""
+
+    __tablename__ = 'sales'
+    __table_args__ = (
+        Index('sales_dates', 'start_date', 'end_date'),
+        CheckConstraint('discount > 0 AND discount <= 100', name='sales_discount_range'),
+        CheckConstraint('end_date > start_date', name='sales_date_order'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    description: Mapped[Optional[str]] = mapped_column(Text)
+    discount: Mapped[decimal.Decimal] = mapped_column(DECIMAL(5, 2))  # percent off
+    start_date: Mapped[datetime.datetime] = mapped_column(DateTime)
+    end_date: Mapped[datetime.datetime] = mapped_column(DateTime)
+
+    products: Mapped[List['Products']] = relationship('Products', secondary='sale_items', back_populates='sales')
+
+
+class Coupons(Base):
+    """
+    A percentage discount on a whole order (not the delivery charge). `name` is the code the
+    customer types (unique, case-insensitive collation).
+
+    A coupon applies when it is active, not expired, the order subtotal is at least min_spend,
+    it has been used fewer than max_uses times, and (if one_per_customer) the email hasn't used
+    it before. Uses are counted from orders, not stored: an order counts unless its status is
+    CANCELLED, VOIDED or EXPIRED.
+    """
+
+    __tablename__ = 'coupons'
+    __table_args__ = (
+        Index('coupons_name', 'name', unique=True),
+        CheckConstraint('discount > 0 AND discount <= 100', name='coupons_discount_range'),
+        CheckConstraint('min_spend IS NULL OR min_spend >= 0', name='coupons_min_spend_non_negative'),
+        CheckConstraint('max_uses IS NULL OR max_uses > 0', name='coupons_max_uses_positive'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(50))
+    discount: Mapped[decimal.Decimal] = mapped_column(DECIMAL(5, 2))  # percent off
+    expiry: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)  # NULL = never expires
+    min_spend: Mapped[Optional[decimal.Decimal]] = mapped_column(DECIMAL(10, 2))  # NULL = no minimum
+    max_uses: Mapped[Optional[int]] = mapped_column(Integer)  # NULL = unlimited
+    one_per_customer: Mapped[bool] = mapped_column(Boolean, server_default=text('0'))  # by email
+    active: Mapped[bool] = mapped_column(Boolean, server_default=text('1'))
+
+    orders: Mapped[List['Orders']] = relationship('Orders', back_populates='coupon')
+
+
+class Orders(Base):
+    """
+    Website orders paid with PayPal using intent=AUTHORIZE: the customer's funds are held when
+    they check out and only captured once the order is picked, so an order we can't fulfil is
+    voided rather than refunded. subtotal/discount/delivery_charge/total are fixed when the order
+    is placed: total = subtotal - discount + delivery_charge.
+
+    Delivery orders need address_line_1 and postcode; collection orders don't need an address.
+    branch is the branch that packs a delivery or that the customer collects from.
+
+    requires_approval is set at checkout when the order contains a pharmacy_only product. Such an
+    order must not be captured until a pharmacist sets approved_by/approved_at; if they refuse
+    it, void the authorisation.
+    """
+
+    __tablename__ = 'orders'
+    __table_args__ = (
+        Index('orders_status_created', 'status', 'created'),
+        Index('orders_email', 'email'),
+        Index('orders_paypal_order_id', 'paypal_order_id', unique=True),
+        CheckConstraint(
+            "fulfilment <> 'DELIVERY' OR (address_line_1 IS NOT NULL AND postcode IS NOT NULL)",
+            name='orders_delivery_needs_address',
+        ),
+        CheckConstraint('delivery_charge >= 0', name='orders_delivery_charge_non_negative'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # Customer
+    name: Mapped[str] = mapped_column(String(100))
+    email: Mapped[str] = mapped_column(String(254))
+    phone: Mapped[Optional[str]] = mapped_column(String(20))
+    # Address (UK); required for delivery
+    address_line_1: Mapped[Optional[str]] = mapped_column(String(200))
+    address_line_2: Mapped[Optional[str]] = mapped_column(String(200))
+    town: Mapped[Optional[str]] = mapped_column(String(100))
+    city: Mapped[Optional[str]] = mapped_column(String(100))
+    country: Mapped[str] = mapped_column(String(100), server_default=text("'United Kingdom'"))
+    postcode: Mapped[Optional[str]] = mapped_column(String(10))
+    status: Mapped[OrderStatus] = mapped_column(
+        Enum(OrderStatus, native_enum=False, length=20), server_default=text("'PENDING'")
+    )
+    # Fulfilment
+    fulfilment: Mapped[Fulfilment] = mapped_column(Enum(Fulfilment, native_enum=False, length=20))
+    branch: Mapped[Branch] = mapped_column(
+        Enum(Branch, native_enum=False, length=20, values_callable=lambda e: [m.value for m in e])
+    )
+    tracking_number: Mapped[Optional[str]] = mapped_column(String(100))
+    # Pharmacist approval (P medicines)
+    requires_approval: Mapped[bool] = mapped_column(Boolean, server_default=text('0'))
+    approved_by: Mapped[Optional[str]] = mapped_column(String(255))
+    approved_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    # Totals, fixed at checkout
+    coupon_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey('coupons.id', ondelete='SET NULL'))
+    subtotal: Mapped[decimal.Decimal] = mapped_column(DECIMAL(10, 2))  # sum of order_items before the coupon
+    discount: Mapped[decimal.Decimal] = mapped_column(DECIMAL(10, 2), server_default=text('0.00'))  # coupon amount in GBP
+    delivery_charge: Mapped[decimal.Decimal] = mapped_column(DECIMAL(10, 2), server_default=text('0.00'))
+    total: Mapped[decimal.Decimal] = mapped_column(DECIMAL(10, 2))  # amount authorised in PayPal
+    # PayPal
+    paypal_order_id: Mapped[Optional[str]] = mapped_column(String(36))
+    paypal_authorization_id: Mapped[Optional[str]] = mapped_column(String(36))  # needed to capture or void
+    paypal_capture_id: Mapped[Optional[str]] = mapped_column(String(36))  # needed to refund
+    created: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
+    updated: Mapped[datetime.datetime] = mapped_column(
+        TIMESTAMP, server_default=text('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP')
+    )
+
+    coupon: Mapped[Optional['Coupons']] = relationship('Coupons', back_populates='orders')
+    items: Mapped[List['OrderItems']] = relationship(
+        'OrderItems', back_populates='order', cascade='all, delete-orphan'
+    )
+    events: Mapped[List['OrderEvents']] = relationship(
+        'OrderEvents', back_populates='order', order_by='OrderEvents.created', cascade='all, delete-orphan'
+    )
+
+
+class OrderEvents(Base):
+    """
+    History of an order for the dashboard: one row per status change, approval, refund or note.
+    status is the order's new status, or NULL for an event that didn't change it (a note).
+    actor is the staff member's Cognito username, or 'customer', 'paypal' or 'system'.
+    """
+
+    __tablename__ = 'order_events'
+    __table_args__ = (
+        Index('order_events_order_created', 'order_id', 'created'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    order_id: Mapped[int] = mapped_column(Integer, ForeignKey('orders.id', ondelete='CASCADE'))
+    status: Mapped[Optional[OrderStatus]] = mapped_column(Enum(OrderStatus, native_enum=False, length=20))
+    note: Mapped[Optional[str]] = mapped_column(Text)
+    actor: Mapped[str] = mapped_column(String(255))
+    created: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
+
+    order: Mapped['Orders'] = relationship('Orders', back_populates='events')
+
+
+class OrderItems(Base):
+    """
+    A line on an order. unit_price is the price actually charged per unit (after any sale) and
+    vat_rate the product's rate, both copied at checkout so later changes don't rewrite old orders.
+    """
+
+    __tablename__ = 'order_items'
+    __table_args__ = (
+        Index('order_items_item', 'item_id'),
+        CheckConstraint('quantity > 0', name='order_items_quantity_positive'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    order_id: Mapped[int] = mapped_column(Integer, ForeignKey('orders.id', ondelete='CASCADE'), primary_key=True)
+    item_id: Mapped[int] = mapped_column(Integer, ForeignKey('products.id', ondelete='RESTRICT'), primary_key=True)
+    quantity: Mapped[int] = mapped_column(Integer)
+    unit_price: Mapped[decimal.Decimal] = mapped_column(DECIMAL(10, 2))
+    vat_rate: Mapped[decimal.Decimal] = mapped_column(DECIMAL(5, 2))  # percent: 0, 5 or 20
+
+    order: Mapped['Orders'] = relationship('Orders', back_populates='items')
+    product: Mapped['Products'] = relationship('Products')
 
 
 class CashSheets(Base):

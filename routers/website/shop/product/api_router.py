@@ -4,9 +4,8 @@ Read-only product catalogue for the website shop: GET /website/shop/product[...]
 Only products that are published (visible) and real (not WooCommerce demo content) are ever
 returned. trade_price and stock_quantity stay internal.
 """
-import datetime
 import math
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -14,8 +13,8 @@ from sqlalchemy import Select, func, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from database import get_db
-from database.models import Categories, Products, SaleItems, Sales, Tags
-from routers.website.shop.common import SLUG_PATTERN, shop_product_filters
+from database.models import Categories, Products, Tags
+from routers.website.shop.common import SLUG_PATTERN, discounted, on_sale_now, shop_product_filters
 from routers.website.shop.product.data_structures import (
     MAX_PAGE_SIZE,
     CategoryRefOut,
@@ -29,26 +28,13 @@ from routers.website.shop.product.data_structures import (
 
 router = APIRouter(prefix="/product")
 
-PENNY = Decimal("0.01")
-
-
-def _on_sale_now():
-    """Subquery of (product_id, discount): the biggest discount among sales running right now."""
-    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)  # DATETIME columns are naive UTC
-    return (
-        select(SaleItems.product_id.label("product_id"), func.max(Sales.discount).label("discount"))
-        .join(Sales, Sales.id == SaleItems.sale_id)
-        .where(Sales.start_date <= now, Sales.end_date > now)
-        .group_by(SaleItems.product_id)
-        .subquery()
-    )
+_on_sale_now = on_sale_now
 
 
 def _price_fields(product: Products, discount: Optional[Decimal]) -> dict:
     if not discount:
         return {"price": product.sale_price}
-    discounted = (product.sale_price * (100 - discount) / 100).quantize(PENNY, rounding=ROUND_HALF_UP)
-    return {"price": product.sale_price, "discounted_price": discounted, "discount_percent": discount}
+    return {"price": product.sale_price, "discounted_price": discounted(product.sale_price, discount), "discount_percent": discount}
 
 
 def _summary(product: Products, discount: Optional[Decimal]) -> dict:

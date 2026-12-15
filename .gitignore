@@ -10,3 +10,5 @@
 !.elasticbeanstalk/*.global.yml
 *.pyc
 *_config.py
+skill.env
+*.env

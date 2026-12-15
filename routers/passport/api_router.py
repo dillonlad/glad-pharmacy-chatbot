@@ -1,5 +1,6 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException, status
+from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, status
 from botocore.exceptions import ClientError
+from auth import verify_token
 from s3_client import S3Client, S3Settings
 import secrets
 import string
@@ -17,7 +18,7 @@ def _random_key(length: int = 8) -> str:
     return ''.join(secrets.choice(alphabet) for _ in range(length))
 
 
-@router.post("/upload", response_model=dict)
+@router.post("/upload", response_model=dict, dependencies=[Depends(verify_token)])
 async def upload_passport_photo(uploaded_photo: UploadFile = File(...)):
     # Validate declared content type first
     if uploaded_photo.content_type not in ("image/jpeg", "image/pjpeg"):

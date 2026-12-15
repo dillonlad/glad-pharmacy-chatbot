@@ -1,10 +1,10 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from auth import verify_token
 from cognito_user import CognitoUser
 import json
 from sqlalchemy import insert, select
 
-from database import SessionLocal, fetch_one
+from database import fetch_one
 from database.models import DashboardSubscriptions
 from routers.subscriptions.data_structures import SubscriptionIn
 from webpush_client import WebpushClient
@@ -45,9 +45,14 @@ async def subscribe_device(
     }
 
 @router.post("/send-notifs", response_model=dict)
-async def send_notifications():
+async def send_notifications(user: CognitoUser = Depends(verify_token)):
+    """
+    Send a test push notification. Admins only.
+    """
 
-    with SessionLocal() as db_session:
-        webpush_client = WebpushClient(db_session)
-        webpush_client.send_push("This is a notif", "from api", "/whatsapp")
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Not authorised.")
+
+    webpush_client = WebpushClient(user.db_session)
+    webpush_client.send_push("This is a notif", "from api", "/whatsapp")
     return {"success": True}

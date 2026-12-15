@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from database import fetch_all
-from database.models import DashboardSites, DashboardSubscriptions, DashboardUsers
+from database.models import DashboardSites, DashboardSubscriptions, DashboardUsersV2, DashboardUserSitesV2
 
 
 class WebpushSettings(BaseSettings):
@@ -31,9 +31,11 @@ class WebpushClient:
         stmt = (
             select(DashboardSubscriptions.endpoint, DashboardSubscriptions.p256dh, DashboardSubscriptions.auth)
             .select_from(DashboardSites)
-            .join(DashboardUsers, DashboardSites.id == DashboardUsers.site_id)
-            .join(DashboardSubscriptions, DashboardUsers.sub == DashboardSubscriptions.sub)
+            .join(DashboardUserSitesV2, DashboardSites.id == DashboardUserSitesV2.site_id)
+            .join(DashboardUsersV2, DashboardUserSitesV2.user_id == DashboardUsersV2.id)
+            .join(DashboardSubscriptions, DashboardUsersV2.sub == DashboardSubscriptions.sub)
             .where(DashboardSites.name.in_(["all", *sites]))
+            .distinct()  # someone in both "all" and a branch is only notified once per device
         )
         all_subs = fetch_all(self._db_session, stmt)
 

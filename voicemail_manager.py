@@ -1,9 +1,12 @@
+from datetime import timedelta
+
+from botocore.exceptions import ClientError
 from pydantic_settings import BaseSettings
 from sqlalchemy import func, insert, select, update
 from sqlalchemy.orm import Session
 
 from database import fetch_all
-from database.models import DashboardSites, VoicemailInboxes, Voicemails
+from database.models import DashboardSites, TranscriptionJobs, VoicemailInboxes, Voicemails
 from s3_client import S3Client, S3Settings
 from email import policy
 from email.parser import BytesParser
@@ -26,6 +29,20 @@ class VoicemailSettings(BaseSettings):
     subject_format: str = "V-Mail from {caller_id} {phone_number} to {inbox} {extension}"
     subject_re_patterns: str = r"V-Mail from (.+?) (anonymous|[\d\s\+]+) to (.+) (\S+)$"
     silent_push: bool = False
+    # How long a link from get_recording works for. Short: the dialog asks for a new one when it's opened.
+    recording_link_seconds: int = 3600
+
+
+# S3 stores the recordings as binary/octet-stream; links say what they are so the browser plays them.
+AUDIO_TYPES = {"wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4", "ogg": "audio/ogg"}
+
+
+class RecordingNotFound(Exception):
+    """The voicemail exists but its recording isn't in S3."""
+
+
+class VoicemailNotFound(Exception):
+    """No voicemail has that id."""
 
 class VoicemailManager:
 
@@ -50,12 +67,70 @@ class VoicemailManager:
                 Voicemails.expiry,
                 Voicemails.created,
                 Voicemails.id.label("voicemail_id"),
+                # "none" until someone asks. Stored status: an unfinished job is brought up to date when its GET is polled.
+                func.coalesce(TranscriptionJobs.status, "none").label("transcription_status"),
             )
             .select_from(DashboardSites)
             .join(VoicemailInboxes, DashboardSites.id == VoicemailInboxes.site_id)
             .join(Voicemails, VoicemailInboxes.id == Voicemails.inbox_id)
+            .outerjoin(TranscriptionJobs, TranscriptionJobs.voicemail_id == Voicemails.id)
             .where(Voicemails.read == 0)
         )
+
+    def get_recording(self, voicemail_id: int) -> dict:
+        """
+        One voicemail's details with fresh links to its recording: `url` plays in the browser,
+        `download_url` saves it. Raises VoicemailNotFound, RecordingNotFound, or ClientError if S3 fails.
+        """
+        voicemail = self._db_session.execute(
+            select(
+                Voicemails.id.label("voicemail_id"),
+                Voicemails.number,
+                Voicemails.filename,
+                Voicemails.created,
+                Voicemails.read,
+                VoicemailInboxes.name.label("inbox_name"),
+                VoicemailInboxes.extension,
+                DashboardSites.name.label("site_name"),
+            )
+            .join(VoicemailInboxes, VoicemailInboxes.id == Voicemails.inbox_id)
+            .join(DashboardSites, DashboardSites.id == VoicemailInboxes.site_id)
+            .where(Voicemails.id == voicemail_id)
+        ).mappings().first()
+        if voicemail is None:
+            raise VoicemailNotFound(voicemail_id)
+        if not voicemail["filename"]:
+            raise RecordingNotFound(voicemail_id)
+
+        key = voicemail["filename"]
+        try:
+            stored = self._s3_client.head_object(key)
+        except ClientError as error:
+            code = error.response.get("Error", {}).get("Code")
+            # The API can read objects but not list the bucket, so S3 answers 403 rather than 404
+            # for a missing key. Its read access covers every object, so treat both as missing.
+            if code in ("404", "NoSuchKey", "403", "AccessDenied"):
+                self._logger.warning("Voicemail %s: recording %s not found in S3 (%s)", voicemail_id, key, code)
+                raise RecordingNotFound(voicemail_id) from error
+            raise
+
+        extension = key.rsplit(".", 1)[-1].lower() if "." in key else "wav"
+        content_type = AUDIO_TYPES.get(extension, "audio/wav")
+        created = voicemail["created"]
+        caller = "".join(ch for ch in (voicemail["number"] or "") if ch.isalnum()) or "unknown"
+        filename = f"voicemail-{caller}-{created:%Y-%m-%d-%H%M}.{extension}" if created else f"voicemail-{caller}.{extension}"
+        seconds = self._settings.recording_link_seconds
+
+        return {
+            **voicemail,
+            "read": bool(voicemail["read"]),
+            "url": self._s3_client.get_presigned_download(key, seconds, content_type, filename),
+            "download_url": self._s3_client.get_presigned_download(key, seconds, content_type, filename, attachment=True),
+            "expires_at": datetime.now(tz=utc) + timedelta(seconds=seconds),
+            "content_type": content_type,
+            "size_bytes": stored.get("ContentLength"),
+            "stored": stored.get("LastModified"),
+        }
 
     def get_total_unread_voicemails(self):
         stmt = select(func.count(Voicemails.id)).where(Voicemails.read == 0)
@@ -211,7 +286,8 @@ class VoicemailManager:
                     webpush_client.send_push(
                         "You have new voicemails",
                         f"You have {site_voicemails[_site]} new voicemails. Please open the dashboard and check.",
-                        [_site]
+                        "/voicemails",
+                        sites=[_site],
                     )
                 except:
                     self._logger.exception(traceback.format_exc())

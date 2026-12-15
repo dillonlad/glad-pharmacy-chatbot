@@ -1,4 +1,5 @@
 import json
+import uuid
 import requests
 from fastapi import Depends, HTTPException, Security
 from fastapi.security import HTTPBearer, APIKeyHeader
@@ -8,6 +9,7 @@ from jwt.algorithms import RSAAlgorithm
 import boto3
 
 from cognito_user import CognitoUser
+from staff_records import ADMIN_GROUP, BRANCHES
 from sqlalchemy.orm import Session
 
 from database import get_db
@@ -24,8 +26,21 @@ class CognitoSettings(BaseSettings):
     app_client_id: str
     algorithms: list[str] = ["RS256"]
     lambda_api_key: str
+    # Local development only: lets the "test" group in. Set cognito_allow_test_group=true in
+    # .vscode/launch.json; never set it on the live API.
+    allow_test_group: bool = False
+    # Shared logins used on the shop PCs (Cognito usernames, comma separated). Someone using one has to
+    # say who they are when they write something that's signed, such as a voicemail note.
+    shop_accounts: str = "lowdhampharmacy,calvertonpharmacy,testuser"
+
+# Being able to sign in isn't enough to use the API: staff must be in one of these Cognito groups,
+# and not in the removed group (people who have left). New branches go in staff_records.BRANCHES.
+STAFF_GROUPS = {*BRANCHES, ADMIN_GROUP}
+TEST_GROUP = "test"  # only counts when cognito_allow_test_group is on
+REMOVED_GROUP = "removed"
 
 security = HTTPBearer()
+_SHOP_SUBS: dict = {}  # filled by CognitoClient.shop_account_subs
 header_scheme = APIKeyHeader(name="x-access-key")
 
 class CognitoClient:
@@ -41,6 +56,10 @@ class CognitoClient:
         return {key["kid"]: key for key in response.json()["keys"]}
     
     @property
+    def allowed_groups(self):
+        return STAFF_GROUPS | {TEST_GROUP} if self._settings.allow_test_group else STAFF_GROUPS
+
+    @property
     def token_settings(self):
         return {
             "algorithms":self._settings.algorithms,
@@ -48,20 +67,65 @@ class CognitoClient:
             "issuer":f"https://cognito-idp.{self._settings.region}.amazonaws.com/{self._settings.userpool_id}",
         }
     
+    @property
+    def shop_usernames(self) -> set[str]:
+        return {name.strip().lower() for name in self._settings.shop_accounts.split(",") if name.strip()}
+
+    def shop_account_subs(self) -> set[str]:
+        """The shop accounts' Cognito subs. They never change, so they're looked up once per pool."""
+        key = (self._settings.userpool_id, self._settings.shop_accounts)
+        if key not in _SHOP_SUBS:
+            subs = set()
+            for username in self.shop_usernames:
+                try:
+                    attrs = self._client.admin_get_user(UserPoolId=self._settings.userpool_id, Username=username)
+                except self._client.exceptions.UserNotFoundException:
+                    continue
+                subs.update(a["Value"] for a in attrs.get("UserAttributes", []) if a["Name"] == "sub")
+            _SHOP_SUBS[key] = subs
+        return _SHOP_SUBS[key]
+
     def admin_get_user(self, email):
         return self._client.admin_get_user(UserPoolId=self._settings.userpool_id, Username=email)
 
     def admin_list_groups_for_user(self, email):
         return self._client.admin_list_groups_for_user(UserPoolId=self._settings.userpool_id, Username=email)
     
+    def _list_all(self, operation, **kwargs):
+        """Every page of a user listing, as one response. Cognito returns at most 60 users a page."""
+        pages = self._client.get_paginator(operation).paginate(UserPoolId=self._settings.userpool_id, **kwargs)
+        return {"Users": [user for page in pages for user in page["Users"]]}
+
+    def create_user(self, email, password, full_name):
+        """
+        Create a staff login and return the new user. The password is temporary: Cognito makes them
+        choose their own the first time they sign in. No email is sent.
+        """
+        # The pool signs people in by email as an alias, so the username itself can't be an email.
+        return self._client.admin_create_user(
+            UserPoolId=self._settings.userpool_id,
+            Username=str(uuid.uuid4()),
+            TemporaryPassword=password,
+            MessageAction="SUPPRESS",
+            UserAttributes=[
+                {"Name": "email", "Value": email},
+                {"Name": "email_verified", "Value": "true"},  # needed to sign in with the email
+                {"Name": "name", "Value": full_name},
+            ],
+        )["User"]
+
+    def add_user_to_group(self, username, group_name):
+        self._client.admin_add_user_to_group(
+            UserPoolId=self._settings.userpool_id, Username=username, GroupName=group_name,
+        )
+
+    def delete_user(self, username):
+        self._client.admin_delete_user(UserPoolId=self._settings.userpool_id, Username=username)
+
     def list_users_in_group(self, group_name):
 
         try:
-            return self._client.list_users_in_group(
-                UserPoolId=self._settings.userpool_id,
-                GroupName=group_name,
-                Limit=50,
-            )
+            return self._list_all("list_users_in_group", GroupName=group_name)
         except self._client.exceptions.InternalErrorException as e:
             print(e.response)
             return {}
@@ -69,10 +133,7 @@ class CognitoClient:
     def list_users(self):
 
         try:
-            return self._client.list_users(
-                UserPoolId=self._settings.userpool_id,
-                Limit=50,
-            )
+            return self._list_all("list_users")
         except self._client.exceptions.InternalErrorException as e:
             print(e.response)
             return {}
@@ -147,6 +208,10 @@ def verify_token(
 
         user_groups_response = cognito_client.admin_list_groups_for_user(email)
         groups = user_groups_response.get("Groups", [])
+        all_group_names = {group["GroupName"] for group in groups}
+        if REMOVED_GROUP in all_group_names or not all_group_names & cognito_client.allowed_groups:
+            raise HTTPException(status_code=403, detail="Not authorised.")
+
         is_admin = False
         user_group_names = []
         for group in groups:
@@ -155,7 +220,11 @@ def verify_token(
             else:
                 user_group_names.append(group["GroupName"])
 
-        return CognitoUser(sub, user_email, user_name, is_admin, user_group_names, db_session, cognito_client)
+        username = response.get("Username", "")
+        return CognitoUser(
+            sub, user_email, user_name, is_admin, user_group_names, db_session, cognito_client,
+            username=username, is_shop_account=username.lower() in cognito_client.shop_usernames,
+        )
 
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token expired")

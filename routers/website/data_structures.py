@@ -169,3 +169,24 @@ class PrescriptionSignupIn(SpamCheckFields):
         if self.sex_at_birth == self.gender:
             self.sex_at_birth = None
         return self
+
+
+class WebsiteUserIn(BaseModel):
+    """PUT /website/user: the customer's name, as they'd like us to use it."""
+
+    name: str = Field(max_length=100)
+
+    @field_validator("name")
+    @classmethod
+    def tidy_name(cls, value: str) -> str:
+        value = " ".join(value.split())
+        if not value:
+            raise ValueError("Enter your name.")
+        return value
+
+
+class WebsiteUserOut(BaseModel):
+    """GET/PUT /website/user. name is null until the customer has saved one."""
+
+    name: Optional[str]
+    created: datetime.datetime

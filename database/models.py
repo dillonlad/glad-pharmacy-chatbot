@@ -89,6 +89,26 @@ class PrescriptionSignups(Base):
     created: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
 
 
+class WebsiteUsers(Base):
+    """
+    Customer accounts on the website, one row per person in the website's Cognito user pool
+    (app client "GladWebsite"; not the staff pool). Added by hand, not generated; created by
+    migrations/2026-12-10_create_website_users.sql. The row is made the first time a signed-in
+    customer calls GET /website/user. Email and password stay in Cognito, not here.
+    """
+
+    __tablename__ = 'website_users'
+    __table_args__ = (
+        Index('website_users_cognito_id', 'cognito_id', unique=True),
+        {'mysql_charset': 'utf8mb4', 'mysql_collate': 'utf8mb4_general_ci'},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    cognito_id: Mapped[str] = mapped_column(String(64))  # the token's "sub" (a UUID)
+    name: Mapped[Optional[str]] = mapped_column(String(100))  # null until the customer saves it
+    created: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
+
+
 # ---------------------------------------------------------------------------------------------
 # Shop (website e-commerce). Added by hand, not generated; created by
 # migrations/2026-12-07_create_shop_tables.sql, 2026-12-07_shop_additions.sql and
@@ -136,6 +156,14 @@ class OrderStatus(str, enum.Enum):
 class Fulfilment(str, enum.Enum):
     DELIVERY = 'DELIVERY'
     COLLECTION = 'COLLECTION'
+
+
+class DeliveryService(str, enum.Enum):
+    """How a website delivery order is sent. LOCAL: our own delivery, within 5 miles of a pharmacy."""
+    LOCAL = 'LOCAL'
+    FIRST_CLASS = 'FIRST_CLASS'
+    SECOND_CLASS = 'SECOND_CLASS'
+    SECOND_CLASS_SIGNED = 'SECOND_CLASS_SIGNED'
 
 
 class Branch(str, enum.Enum):
@@ -382,8 +410,10 @@ class Orders(Base):
     voided rather than refunded. subtotal/discount/delivery_charge/total are fixed when the order
     is placed: total = subtotal - discount + delivery_charge.
 
-    Delivery orders need address_line_1 and postcode; collection orders don't need an address.
+    Delivery orders need address_line_1 and postcode (the shipping address); collection orders
+    don't need one. The billing_* columns are the payer's address, collected for every order.
     branch is the branch that packs a delivery or that the customer collects from.
+    Website orders are created by POST /website/checkout/order (routers/website/checkout).
 
     requires_approval is set at checkout when the order contains a pharmacy_only product. Such an
     order must not be captured until a pharmacist sets approved_by/approved_at; if they refuse
@@ -408,18 +438,29 @@ class Orders(Base):
     name: Mapped[str] = mapped_column(String(100))
     email: Mapped[str] = mapped_column(String(254))
     phone: Mapped[Optional[str]] = mapped_column(String(20))
-    # Address (UK); required for delivery
+    # Shipping address (UK); required for delivery. shipping_name is who it's addressed to.
+    shipping_name: Mapped[Optional[str]] = mapped_column(String(100))
     address_line_1: Mapped[Optional[str]] = mapped_column(String(200))
     address_line_2: Mapped[Optional[str]] = mapped_column(String(200))
     town: Mapped[Optional[str]] = mapped_column(String(100))
     city: Mapped[Optional[str]] = mapped_column(String(100))
     country: Mapped[str] = mapped_column(String(100), server_default=text("'United Kingdom'"))
     postcode: Mapped[Optional[str]] = mapped_column(String(10))
+    # Billing address (the payer's), given at checkout. Nullable only for orders made before it existed.
+    billing_name: Mapped[Optional[str]] = mapped_column(String(100))
+    billing_address_line_1: Mapped[Optional[str]] = mapped_column(String(200))
+    billing_address_line_2: Mapped[Optional[str]] = mapped_column(String(200))
+    billing_town: Mapped[Optional[str]] = mapped_column(String(100))
+    billing_city: Mapped[Optional[str]] = mapped_column(String(100))
+    billing_country: Mapped[Optional[str]] = mapped_column(String(100))
+    billing_postcode: Mapped[Optional[str]] = mapped_column(String(10))
     status: Mapped[OrderStatus] = mapped_column(
         Enum(OrderStatus, native_enum=False, length=20), server_default=text("'PENDING'")
     )
     # Fulfilment
     fulfilment: Mapped[Fulfilment] = mapped_column(Enum(Fulfilment, native_enum=False, length=20))
+    # Delivery orders only: Royal Mail service, or LOCAL for our own delivery.
+    delivery_service: Mapped[Optional[DeliveryService]] = mapped_column(Enum(DeliveryService, native_enum=False, length=30))
     branch: Mapped[Branch] = mapped_column(
         Enum(Branch, native_enum=False, length=20, values_callable=lambda e: [m.value for m in e])
     )
@@ -551,6 +592,9 @@ class DashboardSites(Base):
 
     dashboard_site_routes: Mapped[List['DashboardSiteRoutes']] = relationship('DashboardSiteRoutes', back_populates='site')
     dashboard_users: Mapped[List['DashboardUsers']] = relationship('DashboardUsers', back_populates='site')
+    users_v2: Mapped[List['DashboardUsersV2']] = relationship(
+        'DashboardUsersV2', secondary='dashboard_user_sites_v2', back_populates='sites'
+    )
     voicemail_inboxes: Mapped[List['VoicemailInboxes']] = relationship('VoicemailInboxes', back_populates='site')
 
 
@@ -2683,6 +2727,8 @@ class DashboardSiteRoutes(Base):
 
 
 class DashboardUsers(Base):
+    """Replaced by DashboardUsersV2. Nothing reads this any more."""
+
     __tablename__ = 'dashboard_users'
     __table_args__ = (
         ForeignKeyConstraint(['site_id'], ['dashboard_sites.id'], name='dashboard_users_ibfk_1'),
@@ -2695,6 +2741,41 @@ class DashboardUsers(Base):
     active: Mapped[int] = mapped_column(TINYINT(1), server_default=text("'1'"))
 
     site: Mapped['DashboardSites'] = relationship('DashboardSites', back_populates='dashboard_users')
+
+
+class DashboardUsersV2(Base):
+    """Dashboard staff, one row per person. Their sites are in dashboard_user_sites_v2."""
+
+    __tablename__ = 'dashboard_users_v2'
+    __table_args__ = (
+        Index('dashboard_users_v2_sub', 'sub', unique=True),
+        {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4', 'mysql_collate': 'utf8mb4_general_ci'},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    sub: Mapped[str] = mapped_column(String(100))  # Cognito user id
+    full_name: Mapped[Optional[str]] = mapped_column(String(100))
+    al_entitlement: Mapped[decimal.Decimal] = mapped_column(DECIMAL(5, 2), server_default=text('25.00'))  # annual leave, days per year
+    active: Mapped[bool] = mapped_column(Boolean, server_default=text('1'))
+
+    sites: Mapped[List['DashboardSites']] = relationship(
+        'DashboardSites', secondary='dashboard_user_sites_v2', back_populates='users_v2'
+    )
+
+
+class DashboardUserSitesV2(Base):
+    """Which sites each dashboard user belongs to."""
+
+    __tablename__ = 'dashboard_user_sites_v2'
+    __table_args__ = (
+        ForeignKeyConstraint(['user_id'], ['dashboard_users_v2.id'], ondelete='CASCADE', name='dashboard_user_sites_v2_user'),
+        ForeignKeyConstraint(['site_id'], ['dashboard_sites.id'], name='dashboard_user_sites_v2_site'),
+        Index('dashboard_user_sites_v2_site_id', 'site_id'),
+        {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4', 'mysql_collate': 'utf8mb4_general_ci'},
+    )
+
+    user_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    site_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
 
 
 class Messages(Base):
@@ -2717,6 +2798,68 @@ class Messages(Base):
     created: Mapped[Optional[datetime.datetime]] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
 
     conversation: Mapped['Conversations'] = relationship('Conversations', back_populates='messages')
+
+
+class TranscriptionJobs(Base):
+    """One Amazon Transcribe job per voicemail, made on request. See migrations/2026-12-14_create_transcription_jobs.sql."""
+
+    __tablename__ = 'transcription_jobs'
+    __table_args__ = (
+        ForeignKeyConstraint(['voicemail_id'], ['voicemails.id'], ondelete='CASCADE', name='transcription_jobs_voicemail'),
+        Index('transcription_jobs_voicemail', 'voicemail_id', unique=True),
+        Index('transcription_jobs_name', 'transcribe_job_name', unique=True),
+        {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4', 'mysql_collate': 'utf8mb4_general_ci'},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    voicemail_id: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(20, 'utf8mb4_general_ci'), server_default=text("'queued'"))  # queued, processing, complete, failed
+    transcribe_job_name: Mapped[str] = mapped_column(String(200, 'utf8mb4_general_ci'))
+    output_key: Mapped[str] = mapped_column(String(255, 'utf8mb4_general_ci'))  # Transcribe's output file in the transcripts bucket
+    requested_by: Mapped[str] = mapped_column(String(100, 'utf8mb4_general_ci'))  # Cognito sub of the login that asked
+    error: Mapped[Optional[str]] = mapped_column(String(500, 'utf8mb4_general_ci'))
+    created: Mapped[datetime.datetime] = mapped_column(DateTime, server_default=text('CURRENT_TIMESTAMP'))  # UTC
+    updated: Mapped[datetime.datetime] = mapped_column(DateTime, server_default=text('CURRENT_TIMESTAMP'))  # UTC
+    completed: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)  # UTC
+
+
+class PdfJobs(Base):
+    """One printable PDF of a voicemail, made by lambda_fns/voicemail_pdf. See migrations/2026-12-15_create_pdf_jobs.sql."""
+
+    __tablename__ = 'pdf_jobs'
+    __table_args__ = (
+        ForeignKeyConstraint(['voicemail_id'], ['voicemails.id'], ondelete='CASCADE', name='pdf_jobs_voicemail'),
+        Index('pdf_jobs_voicemail', 'voicemail_id'),
+        {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4', 'mysql_collate': 'utf8mb4_general_ci'},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    voicemail_id: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(20, 'utf8mb4_general_ci'), server_default=text("'processing'"))  # processing, complete, failed
+    output_key: Mapped[Optional[str]] = mapped_column(String(255, 'utf8mb4_general_ci'))  # the PDF in the transcripts bucket
+    requested_by: Mapped[str] = mapped_column(String(100, 'utf8mb4_general_ci'))  # Cognito sub of the login that asked
+    error: Mapped[Optional[str]] = mapped_column(String(500, 'utf8mb4_general_ci'))
+    created: Mapped[datetime.datetime] = mapped_column(DateTime, server_default=text('CURRENT_TIMESTAMP'))  # UTC
+    completed: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)  # UTC
+
+
+class VoicemailNotes(Base):
+    """Staff notes on a voicemail, any number each. See migrations/2026-12-14_create_voicemail_notes.sql."""
+
+    __tablename__ = 'voicemail_notes'
+    __table_args__ = (
+        ForeignKeyConstraint(['voicemail_id'], ['voicemails.id'], ondelete='CASCADE', name='voicemail_notes_voicemail'),
+        Index('voicemail_notes_voicemail_time', 'voicemail_id', 'timestamp'),
+        {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4', 'mysql_collate': 'utf8mb4_general_ci'},
+    )
+
+    MAX_LENGTH = 1000
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    voicemail_id: Mapped[int] = mapped_column(Integer)
+    content: Mapped[str] = mapped_column(String(MAX_LENGTH, 'utf8mb4_general_ci'))
+    timestamp: Mapped[datetime.datetime] = mapped_column(DateTime, server_default=text('CURRENT_TIMESTAMP'))  # UTC
+    author: Mapped[str] = mapped_column(String(100, 'utf8mb4_general_ci'))  # Cognito sub of the writer
 
 
 class VoicemailInboxes(Base):

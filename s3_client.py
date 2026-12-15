@@ -84,6 +84,22 @@ class S3Client:
             Key=key,
         )
     
+    def head_object(self, key):
+        """The object's details without its body. Raises ClientError if it's missing."""
+        return self._s3_client.head_object(Bucket=self._settings.form_uploads_bucket, Key=key)
+
+    def get_presigned_download(self, key, expires_in, content_type=None, filename=None, attachment=False):
+        """
+        A link to the object. content_type overrides what S3 stored, so a browser knows how to play it;
+        attachment makes the browser save it as filename instead of opening it.
+        """
+        params = {"Bucket": self._settings.form_uploads_bucket, "Key": key}
+        if content_type:
+            params["ResponseContentType"] = content_type
+        if filename:
+            params["ResponseContentDisposition"] = f'{"attachment" if attachment else "inline"}; filename="{filename}"'
+        return self.generate_presigned_url("get_object", params, expires_in)
+
     def put_object(self, key, content):
 
         return self._s3_client.put_object(

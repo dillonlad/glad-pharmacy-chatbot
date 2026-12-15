@@ -1,5 +1,5 @@
-from datetime import datetime, timedelta
-from fastapi import APIRouter, BackgroundTasks, Depends
+from datetime import datetime, timedelta, timezone
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 import pytz
 
 from auth import CognitoClient, verify_api_key
@@ -7,6 +7,8 @@ from calendar_manager import CalendarManager
 from sqlalchemy.orm import Session
 
 from database import SessionLocal
+from database.models import PdfJobs
+from routers.webhooks.data_structures import PdfJobOut, PdfJobUpdate
 from whatsapp_client import WhatsAppClient
 from sqs_client import SQSClient
 from voicemail_manager import VoicemailManager
@@ -87,6 +89,25 @@ async def get_all_events_year(year: int = None, month: int = None, db_session: S
     cognito_client = CognitoClient()
 
     return calendar_manager.report_generator_year(cognito_client, report_year, report_month, report_year, 4)
+
+@router.post("/pdf-jobs/{job_id}", response_model=PdfJobOut)
+async def update_pdf_job(job_id: int, update: PdfJobUpdate, db_session: Session = Depends(verify_api_key)):
+    """
+    The voicemail_pdf Lambda says how a PDF went: complete, with where it saved it, or failed.
+    Needs the Lambda key in x-access-key. Safe to send twice, and a complete job stays complete.
+    """
+
+    job = db_session.get(PdfJobs, job_id, with_for_update=True)
+    if job is None:
+        raise HTTPException(status_code=404, detail="This PDF job doesn't exist.")
+
+    if job.status != "complete":
+        job.status = update.status
+        job.output_key = update.output_key if update.status == "complete" else None
+        job.error = update.error if update.status == "failed" else None
+        job.completed = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+    db_session.commit()
+    return {"job_id": job.id, "status": job.status}
 
 @router.get("/s3-extract")
 async def s3_extract(object_key:str):

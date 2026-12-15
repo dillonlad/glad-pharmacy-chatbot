@@ -4,6 +4,7 @@ from auth import CognitoClient, verify_token
 from calendar_manager import CalendarManager
 from routers.staff.clock.data_structures import Leave, LeaveOut, LeaveDecision, NotesIn
 from ses_client import SESClient, SESTemplates
+from staff_records import get_al_entitlement
 from sqlalchemy import DateTime, insert, literal, or_, select, update
 from sqlalchemy.orm import Session
 
@@ -46,13 +47,11 @@ async def book_leave(
     end = params.end.replace(second=0, microsecond=0, tzinfo=None)
 
     calendar_manager = CalendarManager(db_session)
-    al_entitlement = 9999
     matching_user = user.cognito_client.get_user_from_sub(user_sub)
     user_attr = matching_user.get("Attributes", [])
 
     if matching_user and params.type == "annual_leave": 
-        al_entitlement = next((user_attr["Value"] for user_attr in user_attr if user_attr["Name"] in ["al_entitlement", "custom:al_entitlement"]), 25)
-        print(al_entitlement)
+        al_entitlement = get_al_entitlement(db_session, user_sub)
         if not calendar_manager.has_enough_time(user_sub, al_entitlement, params.start, params.end,):
             raise HTTPException(status_code=428, detail="Not enough lime left")
     

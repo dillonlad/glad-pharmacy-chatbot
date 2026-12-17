@@ -1,11 +1,11 @@
 """
-The Glad Pharmacy page for a voicemail transcript: A4, made to be printed, so a white ground, dark text and
+The Glad Pharmacy page for a voicemail transcript, and for a repeat prescription request: A4, made to be printed, so a white ground, dark text and
 nothing that relies on colour. Colours and fonts are the dashboard's (glad-dashboard/src/theme.css); the fonts
 in assets/ are its web fonts as TTF, and logo.svg is its logo with the lettering as outlines.
 """
 
 import unicodedata
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -66,10 +66,39 @@ def transcript_turns(transcript):
     return [(None, None, text)] if text else []
 
 
+def long_date(value, weekday=False):
+    """An ISO date written out, or the text as it is if it isn't one."""
+    try:
+        day = date.fromisoformat(value)
+    except (TypeError, ValueError):
+        return value
+    return f"{day:%A} {day.day} {day:%B %Y}" if weekday else f"{day.day} {day:%B %Y}"
+
+
+def request_rows(details):
+    """The picked-out details as (label, value) rows. None where the caller didn't say."""
+    required_by, as_said = long_date(details.get("required_by"), weekday=True), details.get("required_by_as_said")
+    if as_said:
+        required_by = f"{required_by} (said: \u201c{as_said}\u201d)" if required_by else f"\u201c{as_said}\u201d"
+    differs = {True: "Yes", False: "No"}.get(details.get("phone_differs_from_caller_id"))
+    return [
+        ("Name", details.get("full_name")),
+        ("Date of birth", long_date(details.get("date_of_birth"))),
+        ("Phone number", details.get("phone_number")),
+        ("Differs from caller ID", differs or ("Can't tell: number withheld" if details.get("phone_number") else "No number given")),
+        ("Email", details.get("email")),
+        ("Address", details.get("home_address")),
+        ("Collection or delivery", (details.get("fulfilment") or "").capitalize() or None),
+        ("Required by", required_by),
+        ("More than one patient", "Yes: check who each medicine is for" if details.get("multiple_patients") else "No"),
+    ]
+
+
 class TranscriptPDF(FPDF):
 
-    def __init__(self, footer_note):
+    def __init__(self, footer_note, title="Voicemail transcript"):
         super().__init__(format="A4", unit="mm")
+        self._heading = title
         self._footer_note = footer_note
         self.add_font("Body", "", ASSETS / "AtkinsonHyperlegibleNext-Regular.ttf")
         self.add_font("Body", "B", ASSETS / "AtkinsonHyperlegibleNext-Bold.ttf")
@@ -78,7 +107,7 @@ class TranscriptPDF(FPDF):
         self.set_margins(MARGIN, 14, MARGIN)
         self.c_margin = 0  # text lines up with the rules
         self.set_auto_page_break(True, margin=24)
-        self.set_title("Voicemail transcript")
+        self.set_title(title)
         self.set_author("Glad Pharmacy")
         self.set_lang("en-GB")
 
@@ -101,14 +130,14 @@ class TranscriptPDF(FPDF):
             self.image(ASSETS / "logo.svg", x=MARGIN, y=14, w=48, alt_text="Glad Pharmacy")
             self.style(21, color=NAVY, family="Title")
             self.set_xy(MARGIN + 52, 18.5)
-            self.cell(WIDTH - 52, 10, "Voicemail transcript", align="R")
+            self.cell(WIDTH - 52, 10, self._heading, align="R")
             self.rule(36, NAVY, 0.5)
             self.set_y(42)
         else:
             self.image(ASSETS / "logo.svg", x=MARGIN, y=12, w=24, alt_text="Glad Pharmacy")
             self.style(9.5, color=INK_SOFT)
             self.set_xy(MARGIN + 30, 14)
-            self.cell(WIDTH - 30, 5, "Voicemail transcript, continued", align="R")
+            self.cell(WIDTH - 30, 5, f"{self._heading}, continued", align="R")
             self.rule(23, RULE, 0.25)
             self.set_y(29)
 
@@ -210,20 +239,96 @@ class TranscriptPDF(FPDF):
         self.multi_cell(WIDTH, LINE, self.clean(content), align="L", new_x="LMARGIN", new_y="NEXT")
         self.ln(3.5)
 
+    def table_row(self, cells, shade=False, pad=1.8):
+        """
+        One ruled row. Each cell is (width, parts), and its parts, (text, size, bold, colour), sit under each
+        other. Rows never split across pages; returns False, having drawn nothing, if this one needs a new page.
+        """
+        def lines(width, text, size, bold, color):
+            self.style(size, bold, color)
+            return self.multi_cell(width - 2 * pad, size * 0.48, self.clean(text), align="L", dry_run=True, output="LINES")
+
+        height = 2 * pad + max(
+            sum(len(lines(width, *part)) * part[1] * 0.48 for part in parts) for width, parts in cells
+        )
+        if self.will_page_break(height) and self.get_y() > 40:
+            return False
+        x, top = MARGIN, self.get_y()
+        if shade:
+            self.set_fill_color(*SKY)
+            self.rect(MARGIN, top, WIDTH, height, style="F")
+        for width, parts in cells:
+            y = top + pad
+            for text, size, bold, color in parts:
+                self.style(size, bold, color)
+                self.set_xy(x + pad, y)
+                self.multi_cell(width - 2 * pad, size * 0.48, self.clean(text), align="L", new_x="LEFT", new_y="NEXT")
+                y = self.get_y()
+            x += width
+        self.rule(top + height, RULE, 0.25)
+        self.set_y(top + height)
+        return True
+
+    def request_table(self, rows):
+        for label, value in rows:
+            cells = [
+                (48, [(label, 10.5, False, INK_SOFT)]),
+                (WIDTH - 48, [(value, 11.5, True, INK) if value else ("Not mentioned", 10.5, False, INK_SOFT)]),
+            ]
+            if not self.table_row(cells):
+                self.add_page()
+                self.table_row(cells)
+
+    def medicines_table(self, medicines):
+        columns = [("Medicine", None), ("Strength", "strength"), ("Dose", "dose"), ("Form", "form"), ("Quantity", "quantity")]
+        widths = [64, 25, 37, 24, 24]
+        if any(m.get("for_person") for m in medicines):
+            columns.append(("For", "for_person"))
+            widths = [52, 22, 32, 22, 21, 25]
+        header = [(width, [(label, 9, True, NAVY)]) for width, (label, _) in zip(widths, columns)]
+        self.table_row(header, shade=True)
+        for medicine in medicines:
+            name = medicine.get("name")
+            cells = [(widths[0], [
+                (name, 11.5, True, INK) if name else ("Name not clear", 11.5, True, AMBER_INK),
+                (f"Said: \u201c{medicine.get('as_said') or ''}\u201d", 9.5, False, INK_SOFT),
+            ])]
+            cells += [(w, [(medicine.get(key) or "\u2013", 10.5, False, INK)]) for w, (_, key) in zip(widths[1:], columns[1:])]
+            if not self.table_row(cells):
+                self.add_page()
+                self.table_row(header, shade=True)
+                self.table_row(cells)
+
+    def checklist(self, items):
+        """Things to ask the patient, each with a box to tick on paper."""
+        for item in items:
+            self.room_for(2 * LINE)
+            top = self.get_y()
+            self.set_draw_color(*INK_SOFT)
+            self.set_line_width(0.35)
+            self.rect(MARGIN + 0.2, top + 0.9, 3.8, 3.8)
+            self.set_xy(MARGIN + 7, top)
+            self.style(11)
+            self.multi_cell(WIDTH - 7, LINE, self.clean(item), align="L", new_x="LMARGIN", new_y="NEXT")
+            self.ln(1.5)
+
     def empty(self, text):
         self.style(11, color=INK_SOFT)
         self.multi_cell(WIDTH, LINE, text, align="L", new_x="LMARGIN", new_y="NEXT")
         self.ln(3)
 
 
-def build_pdf(transcript, notes, voicemail=None, printed_by=None, now=None) -> bytes:
-    """The finished PDF. The event's shape is described in main.py."""
+def build_pdf(transcript, notes, voicemail=None, printed_by=None, now=None, repeat=False, details=None) -> bytes:
+    """
+    The finished PDF. The event's shape is described in main.py. A repeat request has its own title and, above
+    the transcript, the `details` picked out of it (repeat_requests.SCHEMA), or a line saying there are none.
+    """
     voicemail = voicemail or {}
     printed = f"Printed {local_time(now or datetime.now(timezone.utc))}"
     if printed_by:
         printed += f" by {printed_by}"
 
-    pdf = TranscriptPDF(footer_note=printed)
+    pdf = TranscriptPDF(printed, title="Repeat request" if repeat else "Voicemail transcript")
     pdf.add_page()
 
     if voicemail:
@@ -235,8 +340,30 @@ def build_pdf(transcript, notes, voicemail=None, printed_by=None, now=None) -> b
         ])
 
     turns = transcript_turns(transcript)
-    if turns:
+    if turns and details:
+        pdf.caution("Transcribed and filled in by a computer. Check every detail against the recording.")
+    elif turns and repeat:
+        pdf.caution("The details couldn't be picked out of this call. Take them from the recording and transcript.")
+    elif turns:
         pdf.caution("Transcribed by a computer. Check names, numbers and medicines against the recording.")
+    if details:
+        pdf.heading("Request details")
+        pdf.ln(-3.5)  # the heading's rule is the table's top line
+        pdf.request_table(request_rows(details))
+        pdf.ln(7)
+        medicines = details.get("medications") or []
+        pdf.heading(f"Medicines ({len(medicines)})" if medicines else "Medicines")
+        if medicines:
+            pdf.ln(-3.5)
+            pdf.medicines_table(medicines)
+            pdf.ln(7)
+        else:
+            pdf.empty("No medicines were picked out of this call.")
+            pdf.ln(4)
+        if details.get("check_with_patient"):
+            pdf.heading("Check with the patient")
+            pdf.checklist(details["check_with_patient"])
+            pdf.ln(5)
     pdf.heading("Transcript")
     for speaker, start, text in turns:
         pdf.turn(speaker, start, text)

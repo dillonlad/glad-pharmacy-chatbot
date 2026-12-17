@@ -9,11 +9,11 @@ from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import Select, func, select
+from sqlalchemy import Select, case, func, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from database import get_db
-from database.models import Categories, Products, Tags
+from database.models import Categories, Products, StockStatus, Tags
 from routers.website.shop.common import SLUG_PATTERN, discounted, on_sale_now, shop_product_filters
 from routers.website.shop.product.data_structures import (
     MAX_PAGE_SIZE,
@@ -66,6 +66,7 @@ def list_products(
     """
     Lists shop products, at most 30 per page. Filters combine (AND). A page past the end
     returns no items; total and total_pages say how many there are.
+    Whatever the sort, in-stock products come first, then out of stock, then discontinued.
     """
 
     filters = shop_product_filters()
@@ -90,6 +91,7 @@ def list_products(
 
     on_sale = _on_sale_now()
     current_price = func.coalesce(Products.sale_price * (100 - on_sale.c.discount) / 100, Products.sale_price)
+    stock_rank = case((Products.stock == StockStatus.IN_STOCK, 0), (Products.stock == StockStatus.OUT_OF_STOCK, 1), else_=2)
     order_by = {
         ProductSort.NAME: (Products.name.asc(),),
         ProductSort.PRICE_ASC: (current_price.asc(), Products.name.asc()),
@@ -101,7 +103,7 @@ def list_products(
         select(Products, on_sale.c.discount)
         .outerjoin(on_sale, on_sale.c.product_id == Products.id)
         .where(*filters)
-        .order_by(*order_by, Products.id)  # id breaks ties so pages never overlap
+        .order_by(stock_rank, *order_by, Products.id)  # id breaks ties so pages never overlap
         .offset((page - 1) * page_size)
         .limit(page_size)
         .options(selectinload(Products.images))

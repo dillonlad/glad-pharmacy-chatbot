@@ -7,7 +7,7 @@ Website checkout with PayPal (Orders v2, intent=AUTHORIZE): POST /website/checko
    PayPal buttons' createOrder.
 2. The customer approves the payment in PayPal (the buttons' onApprove).
 3. POST /website/checkout/order/{paypal_order_id}/authorize  -- authorises the payment (funds are
-   held, not taken), checks the amount, reserves the stock and marks the order AUTHORISED.
+   held, not taken), checks the amount and stock flags, and marks the order AUTHORISED.
 
 Capturing the money stays a staff step once the order is picked (and, for P medicines, approved
 by a pharmacist); see OrderStatus in database/models.py. Off while ecommerce_enabled is false.
@@ -19,7 +19,7 @@ from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path
 from pydantic_settings import BaseSettings
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from config import require_ecommerce
@@ -124,7 +124,8 @@ def _paypal_order_body(order: Orders, lines: list[tuple[Products, int, Decimal]]
 
 
 def _price_basket(params: CheckoutIn | DeliveryQuoteIn, db_session: Session) -> list[tuple[Products, int, Decimal]]:
-    """Each line as (product, quantity, unit price now). 409 with every problem if any line can't be ordered."""
+    """Each line as (product, quantity, unit price now). 409 with every problem if any line can't be ordered.
+    Availability is the product's `stock` flag only: stock_quantity isn't maintained yet, so it's not checked."""
     sale = on_sale_now()
     ids = [line.product_id for line in params.items]
     rows = db_session.execute(
@@ -147,8 +148,6 @@ def _price_basket(params: CheckoutIn | DeliveryQuoteIn, db_session: Session) -> 
             problems.append(LineProblem(product_id=product.id, problem="no_price"))
         elif product.max_per_order and line.quantity > product.max_per_order:
             problems.append(LineProblem(product_id=product.id, problem="too_many", available=product.max_per_order))
-        elif product.stock_quantity < line.quantity:
-            problems.append(LineProblem(product_id=product.id, problem="not_enough_stock", available=product.stock_quantity))
         else:
             lines.append((product, line.quantity, discounted(product.sale_price, discount)))
 
@@ -316,7 +315,7 @@ def authorize_checkout_order(
     paypal_order_id: str = Path(pattern=r"^[A-Z0-9]{10,36}$"),
     db_session: Session = Depends(get_db),
 ):
-    """After the customer approves in PayPal: authorise the payment, reserve the stock, mark it AUTHORISED."""
+    """After the customer approves in PayPal: authorise the payment, check the stock flags, mark it AUTHORISED."""
 
     order = db_session.scalar(
         select(Orders).where(Orders.paypal_order_id == paypal_order_id).options(selectinload(Orders.items)).with_for_update()
@@ -354,40 +353,29 @@ def authorize_checkout_order(
         db_session.commit()
         raise HTTPException(status_code=409, detail="The payment didn't match your order, so we've cancelled it. You haven't been charged.")
 
-    # Reserve the stock. Guarded so two checkouts can't both take the last unit.
-    sold_out = []
-    for item in order.items:
-        reserved = db_session.execute(
-            update(Products)
-            .where(Products.id == item.item_id, Products.stock_quantity >= item.quantity)
-            .values(stock_quantity=Products.stock_quantity - item.quantity)
+    # Check nothing was marked out of stock while the customer was paying. Only the `stock` flag counts:
+    # stock_quantity isn't maintained yet, so it's neither checked nor reduced. The locking read sees
+    # the latest flag, not this transaction's earlier snapshot.
+    item_ids = [item.item_id for item in order.items]
+    in_stock = set(
+        db_session.scalars(
+            select(Products.id)
+            .where(Products.id.in_(item_ids), Products.stock == StockStatus.IN_STOCK)
+            .with_for_update(read=True)
         )
-        if reserved.rowcount != 1:
-            sold_out.append(item.item_id)
+    )
+    sold_out = [item_id for item_id in item_ids if item_id not in in_stock]
 
     if sold_out:
-        db_session.rollback()  # undoes any stock already taken for this order
-        order = db_session.scalar(select(Orders).where(Orders.id == order.id).with_for_update())
         _void(order, authorization["id"], f"Sold out while paying (products {sold_out}); payment voided.")
         db_session.commit()
         raise HTTPException(
             status_code=409,
             detail={
                 "message": "Sorry, something in your basket sold out while you were paying. We've cancelled the payment, so you haven't been charged.",
-                "lines": [LineProblem(product_id=pid, problem="not_enough_stock").model_dump() for pid in sold_out],
+                "lines": [LineProblem(product_id=pid, problem="out_of_stock").model_dump() for pid in sold_out],
             },
         )
-
-    # Keep the stock flag in step with the quantity (see Products).
-    db_session.execute(
-        update(Products)
-        .where(
-            Products.id.in_([item.item_id for item in order.items]),
-            Products.stock_quantity == 0,
-            Products.stock == StockStatus.IN_STOCK,
-        )
-        .values(stock=StockStatus.OUT_OF_STOCK)
-    )
 
     order.paypal_authorization_id = authorization["id"]
     order.status = OrderStatus.AUTHORISED

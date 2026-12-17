@@ -1,5 +1,5 @@
 """
-PayPal Orders v2 calls for website checkout (create, authorize, void).
+PayPal Orders v2 and Payments v2 calls for website orders (create, authorize, capture, void).
 
 Uses the same PAYPAL_* settings as paypal_handler.py. For local testing point it at the sandbox:
 PAYPAL_URL=https://api-m.sandbox.paypal.com with sandbox app credentials in PAYPAL_CLIENT_ID and
@@ -8,6 +8,7 @@ PAYPAL_LIVE_SECRET.
 
 import threading
 import time
+from decimal import Decimal
 from logging import getLogger
 from typing import Any, Optional
 
@@ -98,3 +99,13 @@ def authorize_order(paypal_order_id: str, request_id: str) -> dict:
 
 def void_authorization(authorization_id: str, request_id: str) -> None:
     _call("POST", f"/v2/payments/authorizations/{authorization_id}/void", request_id)
+
+
+def capture_authorization(authorization_id: str, amount: Decimal, request_id: str) -> dict:
+    """Takes the held money. final_capture closes the authorisation, so it can't be charged twice."""
+    body = {"amount": {"currency_code": "GBP", "value": f"{amount:.2f}"}, "final_capture": True}
+    return _call("POST", f"/v2/payments/authorizations/{authorization_id}/capture", request_id, body)
+
+
+def get_capture(capture_id: str) -> dict:
+    return _call("GET", f"/v2/payments/captures/{capture_id}")

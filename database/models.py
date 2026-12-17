@@ -261,9 +261,9 @@ class Products(Base):
     Products that have been ordered can't be deleted (order_items restricts it): set stock to
     DISCONTINUED and visible to false instead.
 
-    stock_quantity is the units on hand. The API keeps `stock` in step with it: when it reaches 0,
-    an IN_STOCK product becomes OUT_OF_STOCK, and back again when it's restocked (DISCONTINUED is
-    only ever set by an admin). Decrement it with a guarded UPDATE
+    `stock` alone decides whether a product can be ordered. stock_quantity (units on hand) isn't
+    maintained yet: checkout neither checks nor reduces it. If it's brought into use, decrement it
+    with a guarded UPDATE
     (... SET stock_quantity = stock_quantity - :n WHERE id = :id AND stock_quantity >= :n) and
     check rowcount, so two checkouts can't oversell the last unit.
 
@@ -497,7 +497,8 @@ class OrderEvents(Base):
     """
     History of an order for the dashboard: one row per status change, approval, refund or note.
     status is the order's new status, or NULL for an event that didn't change it (a note).
-    actor is the staff member's Cognito username, or 'customer', 'paypal' or 'system'.
+    actor is the staff member's Cognito sub (never a shared shop account's: whoever is using one has to
+    say who they are), or 'customer', 'paypal' or 'system'. Rows are only ever added: this is the order's audit trail.
     """
 
     __tablename__ = 'order_events'

@@ -1,5 +1,6 @@
 """
-Makes the printable PDF of a voicemail's transcript and notes.
+Makes the printable PDF of a voicemail's transcript and notes. Voicemails from the repeat prescription
+inboxes also get a table of the details an OpenAI model picked out of the call (see repeat_requests.py).
 
 The API starts this asynchronously (InvocationType="Event") with everything that goes on the page, so it
 needs no database and doesn't have to be in the VPC. It saves the PDF to S3, then tells the API how it went.
@@ -16,6 +17,7 @@ Environment:
     ACCESS_KEY  the API's Lambda key (COGNITO_LAMBDA_API_KEY on the API)
     BUCKET      defaults to glad-voicemail-transcripts
     API_URL     defaults to https://api.gladpharmacy.co.uk
+    OPENAI_API_KEY and the other settings in repeat_requests.py
 
 Its role needs s3:PutObject on the bucket's exports/*. Never log the event: it holds patient information.
 """
@@ -27,7 +29,8 @@ import traceback
 import boto3
 import requests
 
-from pdf_template import build_pdf
+from pdf_template import build_pdf, transcript_turns
+from repeat_requests import ExtractionError, extract, is_repeat_request
 
 BUCKET = os.environ.get("BUCKET", "glad-voicemail-transcripts")
 API_URL = os.environ.get("API_URL", "https://api.gladpharmacy.co.uk").rstrip("/")
@@ -59,6 +62,22 @@ def report(job_id, status, **details):
     raise RuntimeError(f"PDF job {job_id}: the API never took the '{status}' update")
 
 
+def repeat_details(job_id, event):
+    """
+    Extra arguments for build_pdf when the voicemail is a repeat request. If the details can't be picked
+    out, the PDF is still made and says so: staff need the transcript either way.
+    """
+    if not is_repeat_request(event.get("voicemail")):
+        return {}
+    if not transcript_turns(event["transcript"]):
+        return {"repeat": True}  # a silent call: nothing to read
+    try:
+        return {"repeat": True, "details": extract(event["transcript"], event["voicemail"])}
+    except ExtractionError as error:
+        print(f"PDF job {job_id}: no details picked out. {error}")
+        return {"repeat": True}
+
+
 def lambda_handler(event, context):
     job_id = int(event["job_id"])  # without one there's no job to update, so let it raise
     output_key = f"{PREFIX}voicemail-transcript-{job_id}.pdf"
@@ -69,6 +88,7 @@ def lambda_handler(event, context):
             notes=event.get("notes") or [],
             voicemail=event.get("voicemail") or {},
             printed_by=event.get("printed_by"),
+            **repeat_details(job_id, event),
         )
         s3.put_object(
             Bucket=BUCKET,

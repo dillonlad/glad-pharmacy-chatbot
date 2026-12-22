@@ -16,6 +16,7 @@ from routers.voicemails.api_router import router as voicemails_router
 from routers.staff import router as staff_router
 from routers.calendar.api_router import router as calendar_router
 from routers.passport.api_router import router as passport_router
+from routers.products.api_router import router as products_router
 from routers.website.api_router import router as website_router
 
 
@@ -78,6 +79,7 @@ def create_app(logger: Logger = None) -> FastAPI:
     app.include_router(staff_router)
     app.include_router(calendar_router)
     app.include_router(passport_router)
+    app.include_router(products_router)
     app.include_router(website_router)
 
     # Set CORS access (Allows access from a front-end hosted on a separate domain)

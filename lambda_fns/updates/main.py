@@ -1,12 +1,15 @@
+import datetime
 import json
 import boto3
 import os
+from zoneinfo import ZoneInfo
 from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session, aliased
 from db_client import get_db_session
 from models import (
     ContactForms,
     Conversations,
+    PrescriptionCollections,
     PrescriptionSignups,
     Voicemails,
     WpWcOrderAddresses,
@@ -18,6 +21,7 @@ from models import (
 import traceback
 
 dynamodb = boto3.resource('dynamodb', region_name='eu-west-2')
+UK = ZoneInfo('Europe/London')  # collection dates and times are UK local time
 TABLE_NAME = os.environ.get('UPDATES_TABLE_NAME')
 table = dynamodb.Table(TABLE_NAME)
 
@@ -34,6 +38,37 @@ def get_forms(session: Session):
     ) or 0
     return repeats, contact_forms
         
+
+def get_collections(session: Session):
+    """
+    Everyone coming in to collect a prescription from today (UK date, including earlier today) onwards,
+    in the order they're due. Same fields as the API's GET /forms/prescription-collections, as
+    strings, since DynamoDB has no date or time types. The website takes them at most 30 days ahead.
+    """
+    today = datetime.datetime.now(UK).date()
+    rows = session.scalars(
+        select(PrescriptionCollections)
+        .where(PrescriptionCollections.collection_date >= today)
+        .order_by(
+            PrescriptionCollections.collection_date,
+            PrescriptionCollections.collection_time,
+            PrescriptionCollections.id,
+        )
+    )
+    return [
+        {
+            "id": row.id,
+            "patient_name": row.patient_name,
+            "customer_name": row.customer_name,  # None (stored as NULL) when the patient collects it
+            "branch": row.branch_name,
+            "patient_postcode": row.patient_postcode,
+            "collection_date": row.collection_date.isoformat(),
+            "collection_time": row.collection_time.strftime("%H:%M:%S"),
+            "created": str(row.dt_created),  # UTC, as the API sends it
+        }
+        for row in rows
+    ]
+
 
 def get_total_unread_voicemails(session: Session):
     return session.scalar(select(func.count(Voicemails.id)).where(Voicemails.read == 0)) or 0
@@ -137,6 +172,7 @@ def lambda_handler(event, context):
             unread_conversations = get_unread_conversations(session)
             voicemails = get_total_unread_voicemails(session)
             repeats, contact_forms = get_forms(session)
+            collections = get_collections(session)
             
             metadata = {
                 "updates": "current_updates",  # Partition key for the item
@@ -145,6 +181,7 @@ def lambda_handler(event, context):
                 "repeats": repeats,
                 "contact_forms": contact_forms,
                 "unread_voicemails": voicemails,
+                "collections": collections,
             }
             
             # Save/Overwrite the metadata item in DynamoDB

@@ -16,7 +16,7 @@ the production database.
 """
 from typing import List, Optional
 
-from sqlalchemy import BINARY, BigInteger, Boolean, CHAR, CheckConstraint, DECIMAL, Date, DateTime, Double, Enum, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, LargeBinary, SmallInteger, String, TIMESTAMP, Text, VARBINARY, text
+from sqlalchemy import BINARY, BigInteger, Boolean, CHAR, CheckConstraint, DECIMAL, Date, DateTime, Double, Enum, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, LargeBinary, SmallInteger, String, TIMESTAMP, Text, Time, VARBINARY, text
 from sqlalchemy.dialects.mysql import BIGINT, DOUBLE, FLOAT, INTEGER, LONGBLOB, LONGTEXT, MEDIUMINT, MEDIUMTEXT, SMALLINT, TINYBLOB, TINYINT, TINYTEXT
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 import datetime
@@ -136,7 +136,8 @@ class OrderStatus(str, enum.Enum):
     """
     Lifecycle of a PayPal authorize/void order:
     PENDING (order created, customer hasn't approved in PayPal yet) -> AUTHORISED (funds held)
-    -> CAPTURED (stock picked, money taken) -> DISPATCHED / READY_FOR_COLLECTION -> COMPLETED.
+    -> CAPTURED (stock picked, money taken) -> DISPATCHED (delivery: the last step) or
+    READY_FOR_COLLECTION -> COMPLETED (collected). See shop_fulfilment.py.
     A held authorisation that won't be fulfilled is VOIDED (no fee). REFUNDED is only for an order
     already CAPTURED. CANCELLED is a PENDING order the customer abandoned. EXPIRED is an
     authorisation PayPal let lapse (29 days) before it was captured.
@@ -521,6 +522,9 @@ class OrderItems(Base):
     """
     A line on an order. unit_price is the price actually charged per unit (after any sale) and
     vat_rate the product's rate, both copied at checkout so later changes don't rewrite old orders.
+    fulfilled is set when the payment is taken for this line: staff can take it for only the items they
+    have, and the others stay false (not sent, not charged). See shop_charges.py.
+    Added by migrations/2026-12-21_order_items_fulfilled.sql.
     """
 
     __tablename__ = 'order_items'
@@ -535,9 +539,169 @@ class OrderItems(Base):
     quantity: Mapped[int] = mapped_column(Integer)
     unit_price: Mapped[decimal.Decimal] = mapped_column(DECIMAL(10, 2))
     vat_rate: Mapped[decimal.Decimal] = mapped_column(DECIMAL(5, 2))  # percent: 0, 5 or 20
+    fulfilled: Mapped[bool] = mapped_column(Boolean, server_default=text('0'))
 
     order: Mapped['Orders'] = relationship('Orders', back_populates='items')
     product: Mapped['Products'] = relationship('Products')
+    questionnaire: Mapped[Optional['OrderItemsQuestionnaire']] = relationship(
+        'OrderItemsQuestionnaire', back_populates='order_item', uselist=False, cascade='all, delete-orphan'
+    )
+
+
+class QuestionnaireFor(str, enum.Enum):
+    SELF = 'SELF'
+    SOMEONE_ELSE = 'SOMEONE_ELSE'
+
+
+class PatientSex(str, enum.Enum):
+    MALE = 'MALE'
+    FEMALE = 'FEMALE'
+    PREFER_NOT_TO_SAY = 'PREFER_NOT_TO_SAY'
+
+
+class PregnancyStatus(str, enum.Enum):
+    """Pregnant, trying to conceive or breastfeeding."""
+    YES = 'YES'
+    NO = 'NO'
+    NOT_APPLICABLE = 'NOT_APPLICABLE'
+
+
+class SymptomDuration(str, enum.Enum):
+    UNDER_24_HOURS = 'UNDER_24_HOURS'
+    ONE_TO_THREE_DAYS = '1_TO_3_DAYS'
+    FOUR_TO_SEVEN_DAYS = '4_TO_7_DAYS'
+    OVER_ONE_WEEK = 'OVER_1_WEEK'
+
+
+class UsedBefore(str, enum.Enum):
+    YES_WORKED = 'YES_WORKED'  # worked well, no side effects
+    YES_PROBLEMS = 'YES_PROBLEMS'  # side effects or didn't work
+    NO = 'NO'
+
+
+class QuestionnaireStatus(str, enum.Enum):
+    """A pharmacist's decision on a questionnaire (shop_questionnaires.py)."""
+    PENDING = 'PENDING'
+    APPROVED = 'APPROVED'
+    REJECTED = 'REJECTED'
+
+
+def _answer_enum(e, length=20):
+    return Enum(e, native_enum=False, length=length, values_callable=lambda members: [m.value for m in members])
+
+
+class OrderItemsQuestionnaire(Base):
+    """
+    Answers to the Patient Medicine Consultation Questionnaire for one order line: the customer
+    answers it for each pharmacy_only product before it goes in the basket, and a pharmacist
+    reviews it before the order is approved. Keyed like order_items, so one set per line.
+    Created by migrations/2026-12-20_create_order_items_questionnaire.sql.
+
+    Each yes/no question has a *_details column that's required when the answer is yes (enforced
+    by CHECK constraints), as is the patient's name and relationship when it's for someone else.
+    has_red_flags means the pharmacist must review urgently. The three declared_* ticks must all
+    be true. questionnaire_version says which wording was answered, in case the form changes.
+    status is staff's decision: PENDING until reviewed, then APPROVED or REJECTED (a rejected line isn't sent
+    or charged for). Added by migrations/2026-12-21_order_items_questionnaire_status.sql.
+    This is health data: keep it to the API and the pharmacists reviewing the order.
+    """
+
+    __tablename__ = 'order_items_questionnaire'
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ['order_id', 'item_id'], ['order_items.order_id', 'order_items.item_id'], ondelete='CASCADE'
+        ),
+        Index('order_items_questionnaire_red_flags', 'has_red_flags'),
+        CheckConstraint(
+            "for_whom <> 'SOMEONE_ELSE' OR (patient_name IS NOT NULL AND patient_relationship IS NOT NULL)",
+            name='oiq_someone_else_named',
+        ),
+        CheckConstraint("pregnancy <> 'YES' OR pregnancy_details IS NOT NULL", name='oiq_pregnancy_details'),
+        CheckConstraint("used_before <> 'YES_PROBLEMS' OR used_before_details IS NOT NULL", name='oiq_used_before_details'),
+        CheckConstraint('tried_other_treatments = 0 OR other_treatments_details IS NOT NULL', name='oiq_other_treatments_details'),
+        CheckConstraint('takes_other_medicines = 0 OR other_medicines_details IS NOT NULL', name='oiq_other_medicines_details'),
+        CheckConstraint('has_medical_conditions = 0 OR medical_conditions_details IS NOT NULL', name='oiq_medical_conditions_details'),
+        CheckConstraint('has_allergies = 0 OR allergies_details IS NOT NULL', name='oiq_allergies_details'),
+        CheckConstraint('has_red_flags = 0 OR red_flags_details IS NOT NULL', name='oiq_red_flags_details'),
+        CheckConstraint(
+            'declared_accurate = 1 AND declared_pharmacist_review = 1 AND declared_read_leaflet = 1',
+            name='oiq_declared',
+        ),
+        CheckConstraint("status IN ('PENDING', 'APPROVED', 'REJECTED')", name='oiq_status'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    order_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    item_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    questionnaire_version: Mapped[str] = mapped_column(String(20), server_default=text("'2026-12'"))
+    status: Mapped[QuestionnaireStatus] = mapped_column(_answer_enum(QuestionnaireStatus), server_default=text("'PENDING'"))
+    # Section 1: patient
+    for_whom: Mapped[QuestionnaireFor] = mapped_column(_answer_enum(QuestionnaireFor))
+    patient_name: Mapped[Optional[str]] = mapped_column(String(100))  # SOMEONE_ELSE only
+    patient_relationship: Mapped[Optional[str]] = mapped_column(String(100))  # SOMEONE_ELSE only
+    date_of_birth: Mapped[datetime.date] = mapped_column(Date)
+    sex: Mapped[PatientSex] = mapped_column(_answer_enum(PatientSex))
+    pregnancy: Mapped[PregnancyStatus] = mapped_column(_answer_enum(PregnancyStatus))
+    pregnancy_details: Mapped[Optional[str]] = mapped_column(Text)
+    # Section 2: symptoms
+    symptoms: Mapped[str] = mapped_column(Text)
+    symptom_duration: Mapped[SymptomDuration] = mapped_column(_answer_enum(SymptomDuration))
+    used_before: Mapped[UsedBefore] = mapped_column(_answer_enum(UsedBefore))
+    used_before_details: Mapped[Optional[str]] = mapped_column(Text)
+    tried_other_treatments: Mapped[bool] = mapped_column(Boolean)
+    other_treatments_details: Mapped[Optional[str]] = mapped_column(Text)
+    # Section 3: safety checks
+    takes_other_medicines: Mapped[bool] = mapped_column(Boolean)
+    other_medicines_details: Mapped[Optional[str]] = mapped_column(Text)
+    has_medical_conditions: Mapped[bool] = mapped_column(Boolean)
+    medical_conditions_details: Mapped[Optional[str]] = mapped_column(Text)
+    has_allergies: Mapped[bool] = mapped_column(Boolean)
+    allergies_details: Mapped[Optional[str]] = mapped_column(Text)
+    has_red_flags: Mapped[bool] = mapped_column(Boolean)
+    red_flags_details: Mapped[Optional[str]] = mapped_column(Text)
+    # Section 4: declaration
+    declared_accurate: Mapped[bool] = mapped_column(Boolean)
+    declared_pharmacist_review: Mapped[bool] = mapped_column(Boolean)
+    declared_read_leaflet: Mapped[bool] = mapped_column(Boolean)
+    created: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
+
+    order_item: Mapped['OrderItems'] = relationship('OrderItems', back_populates='questionnaire')
+
+
+class PrescriptionCollections(Base):
+    """
+    Notices from patients that they're coming to collect a prescription, and when, from the
+    website (page and endpoint not built yet). Added by hand, not generated; created by
+    migrations/2026-12-20_create_prescription_collections.sql, then
+    2026-12-20_prescription_collections_customer_name.sql. Holds patient names and postcodes:
+    keep access to the staff who handle prescriptions.
+
+    customer_name is the person collecting on the patient's behalf; null when the patient
+    collects it themselves.
+
+    branch_name is one of the Branch values (lowdham | calverton), checked by the Enum in Python
+    and by a CHECK constraint in MySQL. collection_date and collection_time are the patient's
+    chosen UK local date and time, not UTC. The (collection_date, branch_name) index is for
+    listing each branch's collections for a day.
+    """
+
+    __tablename__ = 'prescription_collections'
+    __table_args__ = (
+        CheckConstraint("branch_name IN ('lowdham', 'calverton')", name='prescription_collections_branch'),
+        Index('prescription_collections_date_branch', 'collection_date', 'branch_name'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    patient_name: Mapped[str] = mapped_column(String(100))
+    customer_name: Mapped[Optional[str]] = mapped_column(String(100))  # who's collecting, if not the patient
+    branch_name: Mapped[Branch] = mapped_column(
+        Enum(Branch, native_enum=False, length=20, values_callable=lambda e: [m.value for m in e])
+    )
+    patient_postcode: Mapped[str] = mapped_column(String(10))
+    collection_date: Mapped[datetime.date] = mapped_column(Date)
+    collection_time: Mapped[datetime.time] = mapped_column(Time)
+    dt_created: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
 
 
 class CashSheets(Base):

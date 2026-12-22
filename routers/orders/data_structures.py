@@ -4,7 +4,9 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
-from database.models import Branch, DeliveryService, Fulfilment, OrderStatus
+from datetime import date
+
+from database.models import Branch, DeliveryService, Fulfilment, OrderStatus, QuestionnaireStatus
 
 OrderView = Literal["new", "progress", "finished"]
 
@@ -20,6 +22,7 @@ class ShopOrderItemOut(BaseModel):
     quantity: int
     unit_price: Decimal
     line_total: Decimal
+    fulfilled: bool  # sent and charged for; false until the payment is taken, and for items that had run out
 
 
 class ShopOrderEventOut(BaseModel):
@@ -48,7 +51,8 @@ class ShopOrderOut(BaseModel):
     subtotal: Decimal
     discount: Decimal
     delivery_charge: Decimal
-    total: Decimal
+    total: Decimal  # what PayPal held at checkout
+    amount_taken: Optional[Decimal]  # what the customer paid, once the payment's taken: less if items ran out
     paypal_reference: Optional[str]  # the capture, or the authorisation before it's captured
     hold_expires: Optional[datetime]  # when PayPal lets go of money that's held but not taken
     created: datetime  # UTC
@@ -76,6 +80,24 @@ class StaffActionIn(BaseModel):
     staff_sub: Optional[str] = Field(default=None, max_length=100)
 
 
+class CaptureOrderIn(StaffActionIn):
+
+    # Products on the order that have run out: not sent or charged for. Leave empty to take the whole order.
+    out_of_stock_product_ids: list[int] = Field(default_factory=list, max_length=100)
+
+
+class DispatchOrderIn(StaffActionIn):
+
+    # Royal Mail's tracking number, if the service has one. Spaces are removed. Ignored for local delivery.
+    tracking_number: Optional[str] = Field(default=None, max_length=40)
+
+
+class RefundOrderIn(StaffActionIn):
+    """Why the order is being refunded. The customer's email is worded to match."""
+
+    reason: Literal["out_of_stock", "pharmacist_declined", "customer_request", "other"] = "other"
+
+
 class VoidOrderIn(StaffActionIn):
     """Why the order is being cancelled. The customer's email is worded to match."""
 
@@ -90,10 +112,67 @@ class VoidOrderIn(StaffActionIn):
         return self
 
 
+class QuestionnaireAnswersOut(BaseModel):
+    """The customer's answers, as they gave them. Enum answers are their codes (e.g. 1_TO_3_DAYS)."""
+
+    questionnaire_version: str
+    for_whom: str
+    patient_name: Optional[str]
+    patient_relationship: Optional[str]
+    date_of_birth: date
+    sex: str
+    pregnancy: str
+    pregnancy_details: Optional[str]
+    symptoms: str
+    symptom_duration: str
+    used_before: str
+    used_before_details: Optional[str]
+    tried_other_treatments: bool
+    other_treatments_details: Optional[str]
+    takes_other_medicines: bool
+    other_medicines_details: Optional[str]
+    has_medical_conditions: bool
+    medical_conditions_details: Optional[str]
+    has_allergies: bool
+    allergies_details: Optional[str]
+    has_red_flags: bool  # review urgently
+    red_flags_details: Optional[str]
+    declared_accurate: bool
+    declared_pharmacist_review: bool
+    declared_read_leaflet: bool
+
+
+class QuestionnaireOut(BaseModel):
+
+    product_id: int
+    product_name: str
+    quantity: int
+    status: QuestionnaireStatus
+    submitted: datetime  # UTC
+    answers: QuestionnaireAnswersOut
+
+
+class OrderQuestionnairesOut(BaseModel):
+
+    order_id: int
+    questionnaires: list[QuestionnaireOut]  # only lines that have one (pharmacy medicines)
+
+
+class ReviewQuestionnaireIn(StaffActionIn):
+
+    decision: Literal["APPROVED", "REJECTED"]
+
+
+class ReviewQuestionnaireOut(BaseModel):
+
+    questionnaire: QuestionnaireOut
+    order: "ShopOrderOut"
+
+
 class OrderPaymentOut(BaseModel):
 
     order: ShopOrderOut
-    payment_pending: bool = False  # PayPal is still processing the capture: don't send the order yet
+    payment_pending: bool = False  # PayPal is still processing the capture (don't send the order yet), or the refund
 
 
 class OrderPageOut(BaseModel):

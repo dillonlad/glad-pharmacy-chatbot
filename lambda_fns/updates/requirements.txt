@@ -1,3 +1,4 @@
 boto3
 pymysql
 SQLAlchemy==2.0.36
+tzdata  # UK time zone for zoneinfo, in case the base image has none

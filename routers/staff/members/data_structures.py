@@ -15,7 +15,7 @@ class Member(BaseModel):
     al_entitlement: float = 25.0
     al_used: float = 0.0
     al_remaining: float = 25.0
-    sickness_used: float = 0
+    sickness_used: Optional[float] = None  # None when the signed-in user may not see it
     username: str
 
 class NewMember(BaseModel):

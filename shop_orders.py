@@ -12,13 +12,16 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from database.models import DashboardUsersV2, OrderEvents, OrderItems, Orders, OrderStatus, Products
+from shop_charges import charge_for
 
 # The dashboard's three lists. PENDING and CANCELLED are in none of them: those are checkouts the
-# customer never paid for, so there's nothing for staff to do.
+# customer never paid for, so there's nothing for staff to do. In progress: paid for, to be sent or
+# collected. Sending is the last step for a delivery (we don't hear when it arrives), so DISPATCHED is
+# finished (shop_fulfilment.py).
 VIEWS = {
     "new": (OrderStatus.AUTHORISED,),
-    "progress": (OrderStatus.CAPTURED, OrderStatus.READY_FOR_COLLECTION, OrderStatus.DISPATCHED),
-    "finished": (OrderStatus.COMPLETED, OrderStatus.VOIDED, OrderStatus.REFUNDED, OrderStatus.EXPIRED),
+    "progress": (OrderStatus.CAPTURED, OrderStatus.READY_FOR_COLLECTION),
+    "finished": (OrderStatus.DISPATCHED, OrderStatus.COMPLETED, OrderStatus.VOIDED, OrderStatus.REFUNDED, OrderStatus.EXPIRED),
 }
 LIMIT = 100  # the most orders sent at once
 PAGE_SIZE = 25  # for every order, where there's paging
@@ -140,6 +143,13 @@ def _address(order: Orders, prefix: str, name: str) -> list[str]:
     return shown
 
 
+# The payment's been taken (and maybe refunded since).
+TAKEN = (
+    OrderStatus.CAPTURED, OrderStatus.READY_FOR_COLLECTION, OrderStatus.DISPATCHED, OrderStatus.COMPLETED,
+    OrderStatus.REFUNDED,
+)
+
+
 def order_out(order: Orders) -> dict:
     """An order as the dashboard shows it. Its items, products, images and events must be loaded."""
     held_from = next((event.created for event in order.events if event.status == OrderStatus.AUTHORISED), None)
@@ -148,6 +158,7 @@ def order_out(order: Orders) -> dict:
             "id", "name", "email", "phone", "status", "fulfilment", "delivery_service", "branch", "tracking_number",
             "requires_approval", "approved_at", "subtotal", "discount", "delivery_charge", "total", "created",
         )},
+        "amount_taken": charge_for(order).total if order.status in TAKEN else None,
         "paypal_reference": order.paypal_capture_id or order.paypal_authorization_id,
         "hold_expires": held_from + HOLD if held_from and order.status == OrderStatus.AUTHORISED else None,
         "shipping_address": _address(order, "", "shipping_name") if order.postcode else [],
@@ -163,6 +174,7 @@ def order_out(order: Orders) -> dict:
                 "quantity": item.quantity,
                 "unit_price": item.unit_price,
                 "line_total": item.unit_price * item.quantity,
+                "fulfilled": item.fulfilled,
             }
             for item in sorted(order.items, key=lambda item: item.product.name.lower())
         ],

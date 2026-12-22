@@ -29,8 +29,9 @@ from pydantic_settings import BaseSettings
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from database.models import Branch, DeliveryService, Fulfilment, OrderEvents, OrderItems, Orders
+from database.models import Branch, DeliveryService, Fulfilment, OrderEvents, OrderItems, Orders, QuestionnaireStatus
 from routers.website.checkout.delivery import LABELS as DELIVERY_LABELS
+from shop_charges import charge_for
 
 logger = getLogger("fastapi")
 
@@ -108,10 +109,10 @@ def _address_lines(name, line_1, line_2, town, city, postcode) -> list[str]:
     return [part for part in (name, line_1, line_2, town, city, postcode) if part]
 
 
-def _vat_included(order: Orders) -> Decimal:
-    """VAT inside the item prices (prices include VAT at each product's rate)."""
+def _vat_included(order: Orders, items: Optional[list[OrderItems]] = None) -> Decimal:
+    """VAT inside the item prices (prices include VAT at each product's rate). `items`: all of them by default."""
     total = Decimal("0")
-    for item in order.items:
+    for item in order.items if items is None else items:
         line = item.unit_price * item.quantity
         rate = item.vat_rate or Decimal("0")
         if rate:
@@ -126,13 +127,13 @@ def _td(content: str, style: str = "") -> str:
     return f'<td style="font-family:{FONT};{style}">{content}</td>'
 
 
-def _item_rows(order: Orders) -> str:
+def _item_rows(order: Orders, items: Optional[list[OrderItems]] = None) -> str:
     return "".join(
         f"""<tr>
   {_td(f'{_e(item.product.name if item.product else f"Product {item.item_id}")}<br><span style="color:{INK_SOFT};font-size:14px;">{item.quantity} × {_money(item.unit_price)}</span>', f'padding:12px 0;border-bottom:1px solid {RULE};font-size:16px;line-height:1.4;color:{INK};')}
   {_td(_money(item.unit_price * item.quantity), f'padding:12px 0 12px 16px;border-bottom:1px solid {RULE};font-size:16px;font-weight:700;color:{INK};text-align:right;white-space:nowrap;vertical-align:top;')}
 </tr>"""
-        for item in order.items
+        for item in (order.items if items is None else items)
     )
 
 
@@ -215,10 +216,10 @@ def _page(order: Orders, subject: str, preheader: str, card: str) -> str:
 </html>"""
 
 
-def _items_text(order: Orders) -> str:
+def _items_text(order: Orders, items: Optional[list[OrderItems]] = None) -> str:
     return "\n".join(
         f"  {item.quantity} x {item.product.name if item.product else f'Product {item.item_id}'}  {_money(item.unit_price * item.quantity)}"
-        for item in order.items
+        for item in (order.items if items is None else items)
     )
 
 
@@ -228,6 +229,11 @@ def _text_footer(order: Orders) -> str:
 Glad Pharmacy, G.M. Lad Ltd
 {SITE_URL}
 """
+
+
+def _list_words(words: list[str]) -> str:
+    """'a', 'a and b', 'a, b and c'."""
+    return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} and {words[-1]}"
 
 
 def _first_name(order: Orders) -> str:
@@ -371,58 +377,127 @@ BILLING ADDRESS
 # ---------- Order confirmed ----------
 
 
-def order_confirmed_email(order: Orders) -> Email:
-    """Sent when staff take the payment: the order is packed and on its way, or ready to collect."""
+TRACKING_URL = "https://www.royalmail.com/track-your-item#/tracking-results/{}"
 
+CONFIRMED, SENT, READY = "confirmed", "sent", "ready"
+
+
+def order_confirmed_email(order: Orders) -> Email:
+    """Sent when staff take the payment: we're packing it, and another email follows when it's sent or ready."""
+    return _order_progress_email(order, CONFIRMED)
+
+
+def order_dispatched_email(order: Orders) -> Email:
+    """Sent when staff mark a delivery order as sent, with its tracking number if it has one."""
+    return _order_progress_email(order, SENT)
+
+
+def order_ready_email(order: Orders) -> Email:
+    """Sent when staff mark a collection order as ready to collect."""
+    return _order_progress_email(order, READY)
+
+
+def _order_progress_email(order: Orders, stage: str) -> Email:
     first_name = _first_name(order)
     branch = BRANCHES.get(_value(order.branch), BRANCHES[Branch.LOWDHAM.value])
-    total = _money(order.total)
+    charge = charge_for(order)  # only the items we're sending, if some weren't
+    total = _money(charge.total)
+    tracking_html = tracking_text = ""
 
     if _value(order.fulfilment) == Fulfilment.DELIVERY.value:
         service = _value(order.delivery_service)
         label, note = DELIVERY_LABELS[DeliveryService(service)] if service else ("Delivery", "")
-        if service == DeliveryService.LOCAL.value:
-            subject = f"Your order {order.id} is out for delivery"
-            heading = "Your order's packed and out for delivery."
+        local = service == DeliveryService.LOCAL.value
+        on_its_way = "out for delivery" if local else "on its way"
+        if stage == CONFIRMED:
+            subject = f"Your order {order.id} is confirmed"
+            heading = "Your order's confirmed."
+            intro = f"We're packing it now, and we'll email you again when it's {on_its_way}."
         else:
-            subject = f"Your order {order.id} is on its way"
-            heading = "Your order's packed and on its way."
-        intro = f"{label}. {note}".strip()
-        if order.tracking_number:
-            intro += f" Your tracking number is {order.tracking_number}."
+            subject = f"Your order {order.id} is {on_its_way}"
+            heading = f"Your order's packed and {on_its_way}."
+            intro = f"{label}. {note}".strip()
+            if order.tracking_number and not local:
+                url = TRACKING_URL.format(order.tracking_number)
+                tracking_html = (
+                    f' Your tracking number is <a href="{_e(url)}" style="color:{NAVY};font-weight:700;">'
+                    f"{_e(order.tracking_number)}</a>."
+                )
+                tracking_text = f" Your tracking number is {order.tracking_number}: {url}"
         where_heading = "Delivering to"
         where_lines = _address_lines(
             order.shipping_name or order.name, order.address_line_1, order.address_line_2,
             order.town, order.city, order.postcode,
         )
-        delivery_row = (label, "Free" if not order.delivery_charge else _money(order.delivery_charge))
+        delivery_row = (label, "Free" if not charge.delivery else _money(charge.delivery))
     else:
-        subject = f"Your order {order.id} is ready to collect"
-        heading = "Your order's ready to collect."
-        intro = f"Pick it up from {branch.name} and tell us order number {order.id}. We're open {branch.hours}."
+        if stage == CONFIRMED:
+            subject = f"Your order {order.id} is confirmed"
+            heading = "Your order's confirmed."
+            intro = (
+                f"We're getting it ready at {branch.name}, and we'll email you again when you can collect it. "
+                "Please wait for that email before you come in."
+            )
+        else:
+            subject = f"Your order {order.id} is ready to collect"
+            heading = "Your order's ready to collect."
+            intro = f"Pick it up from {branch.name} and tell us order number {order.id}. We're open {branch.hours}."
         where_heading = "Collect from"
         where_lines = [branch.name, branch.street, branch.town, branch.postcode]
         delivery_row = ("Collection", "Free")
 
-    vat = _vat_included(order)
+    vat = _vat_included(order, charge.sent)
     vat_text = f"Prices include VAT{f' (VAT of {_money(vat)} in the item prices)' if vat else ''}."
     billing_lines = _address_lines(
         order.billing_name, order.billing_address_line_1, order.billing_address_line_2,
         order.billing_town, order.billing_city, order.billing_postcode,
     )
     billing_row = f'<tr><td style="padding:20px 0 0;">{_block("Billing address", billing_lines)}</td></tr>' if billing_lines else ""
-    discount_row = _sum_row("Discount", f"-{_money(order.discount)}") if order.discount else ""
-    charged = "You won't be charged anything else for this order."
+    discount_row = _sum_row("Discount", f"-{_money(charge.discount)}") if charge.discount else ""
 
-    card = f"""  {_card_top(f"Order {order.id} confirmed", f"Good news, {first_name}. {heading}", GREEN)}
-  <p style="margin:0 0 24px;font-family:{FONT};font-size:16px;line-height:1.55;color:{INK};">{_e(intro)}</p>
+    name = lambda item: item.product.name if item.product else f"Product {item.item_id}"  # noqa: E731
+    them = lambda names: "it" if len(names) == 1 else "them"  # noqa: E731
+    if stage == CONFIRMED:
+        paid = f"We've taken your payment of {total} through PayPal."
+        charged = "You won't be charged anything else for this order."
+        if charge.partial:
+            declined = [
+                name(item) for item in charge.missing
+                if item.questionnaire is not None and item.questionnaire.status == QuestionnaireStatus.REJECTED
+            ]
+            ran_out = [name(item) for item in charge.missing if name(item) not in declined]
+            sentences = []
+            if ran_out:
+                sentences.append(
+                    f"Sorry, we'd run out of {_list_words(ran_out)}, so we won't be sending {them(ran_out)} and haven't "
+                    f"charged you for {them(ran_out)}."
+                )
+            if declined:
+                sentences.append(
+                    f"Our pharmacist decided not to supply {_list_words(declined)}, so we won't be sending "
+                    f"{them(declined)} and haven't charged you for {them(declined)}. Call us if you'd like to talk it through."
+                )
+            charged = " ".join(sentences) + (
+                f" PayPal has released the rest of the {_money(order.total)} it was holding. You won't be charged anything "
+                "else for this order."
+            )
+    else:
+        paid = f"You've paid {total}."
+        charged = "There's nothing to pay when you collect it." if stage == READY else "There's nothing else to pay."
+        if charge.partial:
+            left_out = [name(item) for item in charge.missing]
+            charged += f" As we said when we took your payment, {_list_words(left_out)} isn't included and you weren't charged for {them(left_out)}."
+    card_label = {CONFIRMED: f"Order {order.id} confirmed", SENT: f"Order {order.id} sent", READY: f"Order {order.id} ready"}[stage]
 
-  {_mint_note(f"We've taken your payment of {total} through PayPal.", charged)}
+    card = f"""  {_card_top(card_label, f"Good news, {first_name}. {heading}", GREEN)}
+  <p style="margin:0 0 24px;font-family:{FONT};font-size:16px;line-height:1.55;color:{INK};">{_e(intro)}{tracking_html}</p>
+
+  {_mint_note(paid, charged)}
 
   {_card_heading("Order summary")}
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
-  {_item_rows(order)}
-  {_sum_row("Subtotal", _money(order.subtotal))}
+  {_item_rows(order, charge.sent)}
+  {_sum_row("Subtotal", _money(charge.subtotal))}
   {discount_row}
   {_sum_row(delivery_row[0], delivery_row[1])}
   {_sum_row("Total paid", total, strong=True)}
@@ -434,18 +509,18 @@ def order_confirmed_email(order: Orders) -> Email:
   {billing_row}
   </table>
 """
-    discount_text = f"  Discount  -{_money(order.discount)}\n" if order.discount else ""
+    discount_text = f"  Discount  -{_money(charge.discount)}\n" if charge.discount else ""
     billing_text = "\nBILLING ADDRESS\n" + "\n".join(billing_lines) + "\n" if billing_lines else ""
     where_text = "\n".join(where_lines)
     text = f"""Good news, {first_name}. {heading}
 
-{intro}
+{intro}{tracking_text}
 
-We've taken your payment of {total} through PayPal. {charged}
+{paid} {charged}
 
 ORDER {order.id}
-{_items_text(order)}
-  Subtotal  {_money(order.subtotal)}
+{_items_text(order, charge.sent)}
+  Subtotal  {_money(charge.subtotal)}
 {discount_text}  {delivery_row[0]}  {delivery_row[1]}
   Total paid  {total}
 {vat_text}
@@ -454,8 +529,8 @@ ORDER {order.id}
 {where_text}
 {billing_text}
 {_text_footer(order)}"""
-    return Email(subject=subject, html=_page(order, subject, f"We've taken your payment of {total}. {intro}", card), text=text)
-
+    preheader = f"{paid} {intro}" if stage == CONFIRMED else f"{intro}{tracking_text}"
+    return Email(subject=subject, html=_page(order, subject, preheader, card), text=text)
 
 # ---------- Order cancelled ----------
 
@@ -511,6 +586,56 @@ WHAT YOU ORDERED (ORDER {order.id})
     return Email(subject=subject, html=_page(order, subject, f"{not_charged} {released}", card), text=text)
 
 
+# ---------- Order refunded ----------
+
+
+def order_refunded_email(order: Orders, reason: str) -> Email:
+    """Sent when staff cancel an order whose payment was taken. `reason` is one of shop_payments.REASONS."""
+
+    first_name = _first_name(order)
+    charge = charge_for(order)
+    amount = _money(charge.total)
+
+    if reason == "customer_request":
+        heading = f"{first_name}, we've cancelled your order and refunded you."
+        why = "It's cancelled, as you asked."
+    else:
+        heading = f"Sorry, {first_name}. We've had to cancel your order."
+        if reason == "out_of_stock":
+            why = "We can't send it because we've run out of something in it."
+        elif reason == "pharmacist_declined":
+            why = "Our pharmacist checked your order and can't supply it. Call us if you'd like to talk it through."
+        else:
+            why = "We can't supply it this time. Call us if you'd like to know more."
+
+    subject = f"Your order {order.id} has been refunded"
+    refunded = f"We've refunded the {amount} you paid."
+    when = "It goes back the way you paid through PayPal, and can take a few days to show on your bank or card."
+
+    card = f"""  {_card_top(f"Order {order.id} refunded", heading, INK_SOFT)}
+  <p style="margin:0 0 24px;font-family:{FONT};font-size:16px;line-height:1.55;color:{INK};">{_e(why)}</p>
+  {_mint_note(refunded, when)}
+
+  {_card_heading("What you ordered")}
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+  {_item_rows(order, charge.sent)}
+  {_sum_row("Refunded", amount, strong=True)}
+  </table>
+"""
+    text = f"""{heading}
+
+{why}
+
+{refunded} {when}
+
+WHAT YOU ORDERED (ORDER {order.id})
+{_items_text(order, charge.sent)}
+  Refunded  {amount}
+
+{_text_footer(order)}"""
+    return Email(subject=subject, html=_page(order, subject, f"{refunded} {when}", card), text=text)
+
+
 # ---------- Sending ----------
 
 
@@ -545,7 +670,10 @@ def send_order_received(order_id: int) -> None:
             order = db_session.scalar(
                 select(Orders)
                 .where(Orders.id == order_id)
-                .options(selectinload(Orders.items).selectinload(OrderItems.product))
+                .options(
+                    selectinload(Orders.items).selectinload(OrderItems.product),
+                    selectinload(Orders.items).selectinload(OrderItems.questionnaire),
+                )
             )
             if order is None:
                 return
@@ -563,9 +691,24 @@ def send_order_confirmed(order_id: int) -> None:
     _send_update(order_id, order_confirmed_email, "Order confirmed")
 
 
+def send_order_dispatched(order_id: int) -> None:
+    """Background task after staff mark a delivery order as sent."""
+    _send_update(order_id, order_dispatched_email, "Order sent")
+
+
+def send_order_ready(order_id: int) -> None:
+    """Background task after staff mark a collection order as ready."""
+    _send_update(order_id, order_ready_email, "Ready to collect")
+
+
 def send_order_cancelled(order_id: int, reason: str, out_of_stock: list[int]) -> None:
     """Background task after staff release the payment."""
     _send_update(order_id, lambda order: order_cancelled_email(order, reason, out_of_stock), "Order cancelled")
+
+
+def send_order_refunded(order_id: int, reason: str) -> None:
+    """Background task after staff refund the payment."""
+    _send_update(order_id, lambda order: order_refunded_email(order, reason), "Order refunded")
 
 
 def _send_update(order_id: int, build: Callable[[Orders], Email], name: str) -> None:
@@ -577,7 +720,10 @@ def _send_update(order_id: int, build: Callable[[Orders], Email], name: str) -> 
             order = db_session.scalar(
                 select(Orders)
                 .where(Orders.id == order_id)
-                .options(selectinload(Orders.items).selectinload(OrderItems.product))
+                .options(
+                    selectinload(Orders.items).selectinload(OrderItems.product),
+                    selectinload(Orders.items).selectinload(OrderItems.questionnaire),
+                )
             )
             if not OrderEmailSettings().enabled:
                 note = f"{name} email not sent, as order emails are switched off. Let the customer know."

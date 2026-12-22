@@ -1,6 +1,7 @@
 import datetime
 from typing import Literal, Optional
 
+import pytz
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 # Deliberately loose: catches typos like a missing @ without rejecting unusual real addresses.
@@ -169,6 +170,80 @@ class PrescriptionSignupIn(SpamCheckFields):
         if self.sex_at_birth == self.gender:
             self.sex_at_birth = None
         return self
+
+
+# Prescription collection notice ---------------------------------------------------------------
+
+UK_TIMEZONE = pytz.timezone("Europe/London")
+# How far ahead a patient may say they're coming. Catches mistyped years.
+COLLECTION_MAX_DAYS_AHEAD = 30
+# A time this recent still counts: the website's "I'm leaving now" rounds to the nearest 10
+# minutes, which can be a few minutes ago, and the form takes a moment to send.
+COLLECTION_GRACE = datetime.timedelta(minutes=15)
+
+
+def uk_now() -> datetime.datetime:
+    """Current UK local time, naive (collection_date/collection_time are stored as UK local time)."""
+    return datetime.datetime.now(UK_TIMEZONE).replace(tzinfo=None)
+
+
+class PrescriptionCollectionFields(BaseModel):
+    """
+    A patient telling us they're coming to collect a prescription, and when (UK local time).
+    customer_name is whoever is collecting on the patient's behalf; leave it out (or blank) when
+    the patient is collecting it themselves.
+    """
+
+    patient_name: str = Field(min_length=1, max_length=100)
+    customer_name: Optional[str] = Field(default=None, max_length=100)
+    branch_name: Literal["lowdham", "calverton"]
+    patient_postcode: str = Field(pattern=UK_POSTCODE_PATTERN)
+    collection_date: datetime.date
+    collection_time: datetime.time
+
+    @field_validator("patient_name", "customer_name", mode="before")
+    @classmethod
+    def tidy_name(cls, value):
+        if isinstance(value, str):
+            return " ".join(value.split())
+        return value
+
+    @field_validator("customer_name")
+    @classmethod
+    def blank_to_none(cls, value):
+        return value or None
+
+    @field_validator("patient_postcode", mode="before")
+    @classmethod
+    def strip_postcode(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("patient_postcode")
+    @classmethod
+    def format_postcode(cls, value):
+        compact = value.replace(" ", "").upper()
+        return f"{compact[:-3]} {compact[-3:]}"
+
+    @field_validator("collection_time")
+    @classmethod
+    def drop_seconds(cls, value):
+        return value.replace(second=0, microsecond=0, tzinfo=None)
+
+    @model_validator(mode="after")
+    def check_collection(self):
+        if self.customer_name and self.customer_name.casefold() == self.patient_name.casefold():
+            self.customer_name = None
+        now = uk_now()
+        when = datetime.datetime.combine(self.collection_date, self.collection_time)
+        if when < now - COLLECTION_GRACE:
+            raise ValueError("Choose a collection time that hasn't passed.")
+        if self.collection_date > now.date() + datetime.timedelta(days=COLLECTION_MAX_DAYS_AHEAD):
+            raise ValueError(f"Choose a collection date within the next {COLLECTION_MAX_DAYS_AHEAD} days.")
+        return self
+
+
+class PrescriptionCollectionIn(SpamCheckFields, PrescriptionCollectionFields):
+    """POST /website/prescription-collection: a patient's notice, with the website's anti-spam fields."""
 
 
 class WebsiteUserIn(BaseModel):

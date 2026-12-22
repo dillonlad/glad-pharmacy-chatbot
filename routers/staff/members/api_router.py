@@ -15,7 +15,10 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 def list_members(user, add_calendar: bool) -> dict:
-    """The signed-in user's colleagues, with leave worked out for the current leave year (from April)."""
+    """
+    The signed-in user's colleagues, with leave worked out for the current leave year (from April). Sick leave
+    is private: admins get everyone's, and anyone else only their own (None for the rest).
+    """
 
     db_session = user.db_session
     calendar_manager = CalendarManager(db_session)
@@ -47,6 +50,8 @@ def list_members(user, add_calendar: bool) -> dict:
         al_used = calendar_manager.get_time_remaining(month_utc, end_utc, member["sub"])
         member["al_used"] = al_used
         member["al_remaining"] = round(member["al_entitlement"] - al_used, 2)
+        if user.is_admin is not True and member["sub"] != user.sub:
+            member["sickness_used"] = None
 
     return {
         "is_admin": user.is_admin,

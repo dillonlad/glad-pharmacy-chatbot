@@ -4,13 +4,24 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from database.models import Branch, DeliveryService, Fulfilment, OrderStatus
+from database.models import (
+    Branch,
+    DeliveryService,
+    Fulfilment,
+    OrderStatus,
+    PatientSex,
+    PregnancyStatus,
+    QuestionnaireFor,
+    SymptomDuration,
+    UsedBefore,
+)
 from routers.website.data_structures import EMAIL_PATTERN, PHONE_PATTERN
 
 # UK postcodes, with or without the space (normalised to "AB1 2CD" below).
 UK_POSTCODE_PATTERN = r"^[A-Za-z]{1,2}[0-9][A-Za-z0-9]? ?[0-9][A-Za-z]{2}$"
 MAX_LINES = 50
 MAX_QUANTITY = 100
+MAX_ANSWER = 2000  # characters in a free-text questionnaire answer
 
 
 def _tidy(value: Optional[str]) -> Optional[str]:
@@ -53,9 +64,106 @@ class AddressIn(BaseModel):
         return self
 
 
+Answer = Optional[str]
+
+# (yes/no field, its details field, how to ask for them) for each "Yes (please give details)" question.
+_DETAILS_NEEDED = [
+    ("tried_other_treatments", "other_treatments_details", "what else you've tried"),
+    ("takes_other_medicines", "other_medicines_details", "the other medicines you take"),
+    ("has_medical_conditions", "medical_conditions_details", "your medical conditions"),
+    ("has_allergies", "allergies_details", "your allergies"),
+    ("has_red_flags", "red_flags_details", "the symptoms you've had"),
+]
+
+
+class QuestionnaireIn(BaseModel):
+    """
+    The Patient Medicine Consultation Questionnaire for one pharmacy_only product
+    (stored in order_items_questionnaire). Details are required wherever the answer is yes,
+    and all three declarations must be ticked.
+    """
+
+    for_whom: QuestionnaireFor
+    patient_name: Answer = Field(default=None, max_length=100)
+    patient_relationship: Answer = Field(default=None, max_length=100)
+    date_of_birth: datetime.date
+    sex: PatientSex
+    pregnancy: PregnancyStatus
+    pregnancy_details: Answer = Field(default=None, max_length=MAX_ANSWER)
+    symptoms: str = Field(min_length=1, max_length=MAX_ANSWER)
+    symptom_duration: SymptomDuration
+    used_before: UsedBefore
+    used_before_details: Answer = Field(default=None, max_length=MAX_ANSWER)
+    tried_other_treatments: bool
+    other_treatments_details: Answer = Field(default=None, max_length=MAX_ANSWER)
+    takes_other_medicines: bool
+    other_medicines_details: Answer = Field(default=None, max_length=MAX_ANSWER)
+    has_medical_conditions: bool
+    medical_conditions_details: Answer = Field(default=None, max_length=MAX_ANSWER)
+    has_allergies: bool
+    allergies_details: Answer = Field(default=None, max_length=MAX_ANSWER)
+    has_red_flags: bool
+    red_flags_details: Answer = Field(default=None, max_length=MAX_ANSWER)
+    declared_accurate: Literal[True]
+    declared_pharmacist_review: Literal[True]
+    declared_read_leaflet: Literal[True]
+
+    @field_validator(
+        "patient_name",
+        "patient_relationship",
+        "pregnancy_details",
+        "symptoms",
+        "used_before_details",
+        "other_treatments_details",
+        "other_medicines_details",
+        "medical_conditions_details",
+        "allergies_details",
+        "red_flags_details",
+        mode="before",
+    )
+    @classmethod
+    def tidy_text(cls, value):
+        # Keeps line breaks in longer answers; just trims, and blank becomes None.
+        return (value.strip() or None) if isinstance(value, str) else value
+
+    @field_validator("date_of_birth")
+    @classmethod
+    def plausible_birth_date(cls, value: datetime.date):
+        today = datetime.date.today()
+        if value > today:
+            raise ValueError("The date of birth can't be in the future.")
+        if value.year < today.year - 120:
+            raise ValueError("Check the date of birth.")
+        return value
+
+    @model_validator(mode="after")
+    def details_where_needed(self):
+        if self.for_whom == QuestionnaireFor.SOMEONE_ELSE:
+            if not self.patient_name or not self.patient_relationship:
+                raise ValueError("Give the patient's name and their relationship to you.")
+        else:
+            self.patient_name = self.patient_relationship = None
+        if self.pregnancy == PregnancyStatus.YES and not self.pregnancy_details:
+            raise ValueError("Tell us more about the pregnancy, trying to conceive or breastfeeding.")
+        if self.pregnancy != PregnancyStatus.YES:
+            self.pregnancy_details = None
+        if self.used_before == UsedBefore.YES_PROBLEMS and not self.used_before_details:
+            raise ValueError("Tell us about the side effects, or how it didn't work.")
+        if self.used_before != UsedBefore.YES_PROBLEMS:
+            self.used_before_details = None
+        for answer, details, what in _DETAILS_NEEDED:
+            if getattr(self, answer) and not getattr(self, details):
+                raise ValueError(f"Tell us {what}.")
+            if not getattr(self, answer):
+                setattr(self, details, None)
+        return self
+
+
 class CheckoutLineIn(BaseModel):
     product_id: int = Field(gt=0)
     quantity: int = Field(ge=1, le=MAX_QUANTITY)
+    # Required when ordering a pharmacy_only product; ignored for other products and by /delivery-quote.
+    questionnaire: Optional[QuestionnaireIn] = None
 
 
 class CheckoutIn(BaseModel):
@@ -126,7 +234,7 @@ class LineProblem(BaseModel):
     """Why a basket line can't be ordered, so the website can point at it."""
 
     product_id: int
-    problem: Literal["not_found", "out_of_stock", "no_price", "too_many", "not_enough_stock"]
+    problem: Literal["not_found", "out_of_stock", "no_price", "too_many", "not_enough_stock", "questionnaire_required"]
     available: Optional[int] = None  # the most that can be ordered, for too_many / not_enough_stock
 
 

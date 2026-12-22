@@ -52,6 +52,7 @@ class MessageOut(BaseModel):
     isMe: bool
     status: Optional[str]
     metadata: Optional[Union[list, dict]]
+    created: Optional[datetime] = None  # UTC. None on a message that's only just been sent.
 
 class MessagesOut(BaseModel):
 

@@ -1,6 +1,7 @@
 from pydantic_settings import BaseSettings
 import boto3
 import json
+import re
 from pytz import utc
 import os
 import traceback
@@ -81,6 +82,31 @@ class WhatsAppClient:
         )
         return response
     
+    @staticmethod
+    def _template_text(wording, components):
+        """
+        A template's wording with its blanks filled in.
+
+        :param wording: The template's message_preview, with {{name}} blanks and line breaks written as \\n.
+        :param components: The components sent to WhatsApp, or None.
+        :return: The full message. Without any wording, just what staff typed, or "Template" if they typed nothing.
+        """
+
+        values = {
+            parameter["parameter_name"]: str(parameter["text"])
+            for component in components or []
+            for parameter in component["parameters"]
+        }
+        if not wording:
+            typed = [value for name, value in values.items() if name != "user_name"]
+            return "\n".join(typed) or "Template"
+        # One pass, so a value that happens to contain {{...}} is left as it was typed.
+        return re.sub(
+            r"\{\{\s*(\w+)\s*\}\}",
+            lambda blank: values.get(blank.group(1), blank.group(0)),
+            wording.replace("\\n", "\n"),
+        )
+
     def send_template_message(
             self, 
             conversation_id, 
@@ -105,11 +131,16 @@ class WhatsAppClient:
         
         template = fetch_one(
             self._db_session,
-            select(WhatsappTemplates.description).where(WhatsappTemplates.name == template_name),
+            select(WhatsappTemplates.description, WhatsappTemplates.message_preview).where(WhatsappTemplates.name == template_name),
         )
         if template is None:
             raise HTTPException(status_code=404, detail="No template.")
-        
+
+        # What the patient will read, kept encrypted like any other message. Done before sending,
+        # so a problem here can't leave a sent message unrecorded.
+        message = self._template_text(template["message_preview"], components)
+        encrypted_message = self._kms_client.encrypt_message(message)
+
         recipient = conversation["phone_number"]
 
         template_payload = {"language": {"code": "en"}, "name": template_name}
@@ -134,7 +165,6 @@ class WhatsAppClient:
 
         if response.get("ResponseMetadata", {}).get("HTTPStatusCode", None) == 200 and response.get("messageId", None) is not None:
 
-            encrypted_message = self._kms_client.encrypt_message("Template")
             metadata_dict = {
                             "template": template["description"]
                         }
@@ -150,7 +180,7 @@ class WhatsAppClient:
         else:
             raise HTTPException(status_code=500, detail="Failed to send WhatsApp message.")
         
-        previous_messages["messages"].append({"id": -1, "message": "Template", "type": "template", "isMe": True, "status": "sending", "metadata": metadata_dict})
+        previous_messages["messages"].append({"id": -1, "message": message, "type": "template", "isMe": True, "status": "sending", "metadata": metadata_dict})
         return previous_messages
 
     def send_message(
@@ -267,17 +297,18 @@ class WhatsAppClient:
         :return channels: Fictionary containing a list of conversations and their last message.
         """
         
-        # Latest message per conversation.
-        latest = (
-            select(Messages.conversation_id, func.max(Messages.created).label("latest"))
-            .group_by(Messages.conversation_id)
-            .subquery("m2")
-        )
-        top_message = (
-            select(Messages.conversation_id, Messages.message, Messages.metadata_.label("metadata"), Messages.created)
-            .join(latest, (Messages.conversation_id == latest.c.conversation_id) & (Messages.created == latest.c.latest))
-            .subquery("top_message")
-        )
+        # Latest message per conversation. Times are only to the second, so the id settles ties:
+        # without it, a chat whose last two messages share a second is listed twice.
+        ranked = select(
+            Messages.conversation_id,
+            Messages.message,
+            Messages.metadata_.label("metadata"),
+            Messages.created,
+            func.row_number()
+            .over(partition_by=Messages.conversation_id, order_by=(Messages.created.desc(), Messages.id.desc()))
+            .label("position"),
+        ).subquery("ranked")
+        top_message = select(ranked).where(ranked.c.position == 1).subquery("top_message")
         subtitle = case(
             ((top_message.c.message.is_not(None)) & (top_message.c.message != ""), top_message.c.message),
             (top_message.c.metadata.is_not(None), "Multimedia"),

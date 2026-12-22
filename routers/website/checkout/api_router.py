@@ -4,7 +4,8 @@ Website checkout with PayPal (Orders v2, intent=AUTHORIZE): POST /website/checko
 1. POST /website/checkout/order  -- the basket, customer details, billing and shipping addresses.
    The API prices every line from the catalogue (the website never sends prices), saves the order
    as PENDING and creates the matching PayPal order. The website hands paypal_order_id to the
-   PayPal buttons' createOrder.
+   PayPal buttons' createOrder. Each P medicine (pharmacy_only) line must carry its consultation
+   questionnaire, saved to order_items_questionnaire for the pharmacist to review.
 2. The customer approves the payment in PayPal (the buttons' onApprove).
 3. POST /website/checkout/order/{paypal_order_id}/authorize  -- authorises the payment (funds are
    held, not taken), checks the amount and stock flags, and marks the order AUTHORISED.
@@ -24,7 +25,17 @@ from sqlalchemy.orm import Session, selectinload
 
 from config import require_ecommerce
 from database import get_db
-from database.models import DeliveryService, Fulfilment, OrderEvents, OrderItems, Orders, OrderStatus, Products, StockStatus
+from database.models import (
+    DeliveryService,
+    Fulfilment,
+    OrderEvents,
+    OrderItems,
+    OrderItemsQuestionnaire,
+    Orders,
+    OrderStatus,
+    Products,
+    StockStatus,
+)
 from routers.website.checkout import paypal
 from routers.website.checkout.emails import send_order_received
 from routers.website.checkout.delivery import DeliverySettings, choose_delivery, delivery_options
@@ -123,9 +134,12 @@ def _paypal_order_body(order: Orders, lines: list[tuple[Products, int, Decimal]]
     }
 
 
-def _price_basket(params: CheckoutIn | DeliveryQuoteIn, db_session: Session) -> list[tuple[Products, int, Decimal]]:
+def _price_basket(
+    params: CheckoutIn | DeliveryQuoteIn, db_session: Session, need_questionnaires: bool = False
+) -> list[tuple[Products, int, Decimal]]:
     """Each line as (product, quantity, unit price now). 409 with every problem if any line can't be ordered.
-    Availability is the product's `stock` flag only: stock_quantity isn't maintained yet, so it's not checked."""
+    Availability is the product's `stock` flag only: stock_quantity isn't maintained yet, so it's not checked.
+    With need_questionnaires (placing an order), a pharmacy_only product without its questionnaire is a problem."""
     sale = on_sale_now()
     ids = [line.product_id for line in params.items]
     rows = db_session.execute(
@@ -148,6 +162,8 @@ def _price_basket(params: CheckoutIn | DeliveryQuoteIn, db_session: Session) -> 
             problems.append(LineProblem(product_id=product.id, problem="no_price"))
         elif product.max_per_order and line.quantity > product.max_per_order:
             problems.append(LineProblem(product_id=product.id, problem="too_many", available=product.max_per_order))
+        elif need_questionnaires and product.pharmacy_only and line.questionnaire is None:
+            problems.append(LineProblem(product_id=product.id, problem="questionnaire_required"))
         else:
             lines.append((product, line.quantity, discounted(product.sale_price, discount)))
 
@@ -185,10 +201,14 @@ def delivery_quote(params: DeliveryQuoteIn, db_session: Session = Depends(get_db
 
 @router.post("/order", response_model=CheckoutOrderOut, status_code=201)
 def create_checkout_order(params: CheckoutIn, db_session: Session = Depends(get_db)):
-    """Prices the basket, saves a PENDING order and creates its PayPal order (intent AUTHORIZE)."""
+    """Prices the basket, saves a PENDING order and creates its PayPal order (intent AUTHORIZE).
+    Each pharmacy_only product needs its questionnaire, which is saved with its order line."""
 
     settings = CheckoutSettings()
-    lines = _price_basket(params, db_session)
+    lines = _price_basket(params, db_session, need_questionnaires=True)
+    questionnaires = {
+        line.product_id: line.questionnaire for line in params.items if line.questionnaire is not None
+    }
 
     subtotal = sum((unit_price * quantity for _, quantity, unit_price in lines), ZERO)
     delivery_charge, delivery_service, delivery_label = ZERO, None, None
@@ -235,14 +255,25 @@ def create_checkout_order(params: CheckoutIn, db_session: Session = Depends(get_
         total=total,
     )
     order.items = [
-        OrderItems(item_id=product.id, quantity=quantity, unit_price=unit_price, vat_rate=product.vat_rate)
+        OrderItems(
+            item_id=product.id,
+            quantity=quantity,
+            unit_price=unit_price,
+            vat_rate=product.vat_rate,
+            # Only P medicines keep their answers; one sent for any other product is dropped.
+            questionnaire=(
+                OrderItemsQuestionnaire(item_id=product.id, **questionnaires[product.id].model_dump())
+                if product.pharmacy_only
+                else None
+            ),
+        )
         for product, quantity, unit_price in lines
     ]
-    order.events = [
-        OrderEvents(status=OrderStatus.PENDING, actor="customer", note="Order placed on the website; waiting for PayPal approval."
-            + (f" Delivery: {delivery_label}." if delivery_label else ""),
-        )
-    ]
+    red_flags = [product.name for product, _, _ in lines if product.pharmacy_only and questionnaires[product.id].has_red_flags]
+    note = "Order placed on the website; waiting for PayPal approval." + (f" Delivery: {delivery_label}." if delivery_label else "")
+    if red_flags:
+        note += " Red flag symptoms reported for: " + ", ".join(red_flags) + ". A pharmacist must review urgently."
+    order.events = [OrderEvents(status=OrderStatus.PENDING, actor="customer", note=note)]
     db_session.add(order)
     db_session.flush()  # gives order.id for PayPal's invoice_id
 

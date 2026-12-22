@@ -8,8 +8,10 @@ from pydantic_settings import BaseSettings
 from sqlalchemy.orm import Session
 
 from database import get_db
-from database.models import ContactForms, PrescriptionSignups
-from routers.website.data_structures import ContactFormIn, PrescriptionSignupIn, SpamCheckFields, StatusOut
+from database.models import ContactForms, PrescriptionCollections, PrescriptionSignups
+from routers.website.data_structures import (
+    ContactFormIn, PrescriptionCollectionIn, PrescriptionSignupIn, SpamCheckFields, StatusOut,
+)
 from routers.website.shop.api_router import router as shop_router
 from routers.website.checkout.api_router import router as checkout_router
 from routers.website.user import router as user_router
@@ -50,6 +52,7 @@ logger = getLogger("fastapi")
 # Fastest plausible time from opening each form to sending it. Anything quicker is a bot.
 CONTACT_MIN_SECONDS = 3
 SIGNUP_MIN_SECONDS = 10
+COLLECTION_MIN_SECONDS = 5
 
 
 def is_spam(params: SpamCheckFields, min_seconds: float, form: str) -> bool:
@@ -92,6 +95,23 @@ async def submit_prescription_signup(params: PrescriptionSignupIn, db_session: S
         return StatusOut(status="ok")
 
     db_session.add(PrescriptionSignups(**params.model_dump(exclude=set(SpamCheckFields.model_fields))))
+    db_session.commit()
+
+    return StatusOut(status="ok")
+
+
+@router.post("/prescription-collection", response_model=StatusOut)
+async def submit_prescription_collection(params: PrescriptionCollectionIn, db_session: Session = Depends(get_db)):
+    """
+    Receives a patient's notice that they (or someone on their behalf) are coming to collect a
+    prescription, and when, and stores it in prescription_collections (timestamped by the
+    database). Likely spam is dropped without saving.
+    """
+
+    if is_spam(params, COLLECTION_MIN_SECONDS, "prescription-collection"):
+        return StatusOut(status="ok")
+
+    db_session.add(PrescriptionCollections(**params.model_dump(exclude=set(SpamCheckFields.model_fields))))
     db_session.commit()
 
     return StatusOut(status="ok")

@@ -1,5 +1,5 @@
 """
-SQLAlchemy models for the tables this Lambda uses: ContactForms, Conversations, PrescriptionSignups, Voicemails, WpFormEntries, WpWcOrders, WpWcOrderAddresses, WpWoocommerceOrderItems, WpWoocommerceOrderItemmeta, WpWcProductMetaLookup.
+SQLAlchemy models for the tables this Lambda uses: ContactForms, Conversations, PrescriptionCollections, PrescriptionSignups, Voicemails, WpFormEntries, WpWcOrders, WpWcOrderAddresses, WpWoocommerceOrderItems, WpWoocommerceOrderItemmeta, WpWcProductMetaLookup.
 
 Copied from the API's database/models.py (the full schema, generated from the live database)
 because this Lambda is built from its own folder and can't import that package.
@@ -9,7 +9,7 @@ JSON `metadata` columns are mapped as `metadata_`: pass and receive dicts, None 
 """
 from typing import List, Optional
 
-from sqlalchemy import BINARY, BigInteger, Boolean, CHAR, DECIMAL, Date, DateTime, Double, Enum, Float, ForeignKeyConstraint, Index, Integer, JSON, LargeBinary, SmallInteger, String, TIMESTAMP, Text, VARBINARY, text
+from sqlalchemy import BINARY, BigInteger, Boolean, CHAR, DECIMAL, Date, DateTime, Double, Enum, Float, ForeignKeyConstraint, Index, Integer, JSON, LargeBinary, SmallInteger, String, TIMESTAMP, Text, Time, VARBINARY, text
 from sqlalchemy.dialects.mysql import BIGINT, DOUBLE, FLOAT, INTEGER, LONGBLOB, LONGTEXT, MEDIUMINT, MEDIUMTEXT, SMALLINT, TINYBLOB, TINYINT, TINYTEXT
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 import datetime
@@ -60,6 +60,24 @@ class Voicemails(Base):
     filename: Mapped[Optional[str]] = mapped_column(String(100, 'utf8mb4_general_ci'))
     presigned_url: Mapped[Optional[str]] = mapped_column(String(5000, 'utf8mb4_general_ci'))
     expiry: Mapped[Optional[int]] = mapped_column(Integer)
+
+
+class PrescriptionCollections(Base):
+    """
+    Patients coming in to collect a prescription, and when (UK local time). Only the columns this
+    Lambda sends on. branch_name is 'lowdham' or 'calverton' (a CHECK in MySQL; a plain string here).
+    """
+
+    __tablename__ = 'prescription_collections'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    patient_name: Mapped[str] = mapped_column(String(100))
+    customer_name: Mapped[Optional[str]] = mapped_column(String(100))
+    branch_name: Mapped[str] = mapped_column(String(20))
+    patient_postcode: Mapped[str] = mapped_column(String(10))
+    collection_date: Mapped[datetime.date] = mapped_column(Date)
+    collection_time: Mapped[datetime.time] = mapped_column(Time)
+    dt_created: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
 
 
 class PrescriptionSignups(Base):

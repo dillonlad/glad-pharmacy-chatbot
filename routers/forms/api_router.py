@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from database.models import Branch, ContactForms, PrescriptionCollections, PrescriptionSignups
 from auth import verify_token
+from live import Topic, announce
 from routers.forms.data_structures import (
     ContactFormsOut, FormType, PrescriptionCollectionOut, PrescriptionCollectionStaffIn, PrescriptionCollectionsOut,
     PrescriptionSignupsOut,
@@ -50,11 +51,14 @@ def unseen_page(entries: list) -> dict:
     return {"forms": entries, "page": 1, "pages": 1, "total": len(entries)}
 
 
-def mark_seen(db_session: Session, model, form_id: int, not_found: str) -> None:
-    result = db_session.execute(update(model).where(model.id == form_id).values(seen=True))
+def mark_seen(db_session: Session, model, form_id: int, not_found: str, topic: Topic) -> None:
+    result = db_session.execute(update(model).where(model.id == form_id, model.seen.is_(False)).values(seen=True))
     if result.rowcount == 0:
-        raise HTTPException(status_code=404, detail=not_found)
+        if db_session.scalar(select(model.id).where(model.id == form_id)) is None:
+            raise HTTPException(status_code=404, detail=not_found)
+        return  # someone's already marked it
     db_session.commit()
+    announce(topic)
 
 
 # Repeat prescription sign-ups --------------------------------------------------------------
@@ -85,7 +89,7 @@ async def mark_prescription_signup_read(form_id: int, user=Depends(verify_token)
     """
 
     db_session = user.db_session
-    mark_seen(db_session, PrescriptionSignups, form_id, "Sign-up not found.")
+    mark_seen(db_session, PrescriptionSignups, form_id, "Sign-up not found.", "repeat_signups")
 
     return PrescriptionSignupsOut.model_validate(
         unseen_page(get_unseen(db_session, PrescriptionSignups)), from_attributes=True
@@ -135,6 +139,7 @@ async def add_prescription_collection(params: PrescriptionCollectionStaffIn, use
     collection = PrescriptionCollections(**params.model_dump())
     db_session.add(collection)
     db_session.commit()
+    announce("collections")
     db_session.refresh(collection)  # for the time the database stamped on it
     return _collection_out(collection)
 
@@ -172,7 +177,7 @@ async def mark_contact_form_read(form_id: int, user=Depends(verify_token)):
     """
 
     db_session = user.db_session
-    mark_seen(db_session, ContactForms, form_id, "Contact form not found.")
+    mark_seen(db_session, ContactForms, form_id, "Contact form not found.", "contact_forms")
 
     return ContactFormsOut.model_validate(
         {"forms": get_unseen(db_session, ContactForms)}, from_attributes=True

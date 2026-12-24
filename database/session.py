@@ -6,13 +6,14 @@ Connection settings come from the same `db_*` environment variables as before
 """
 
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Iterator
 from urllib.parse import quote_plus
 
 from pydantic_settings import BaseSettings
-from sqlalchemy import Executable, create_engine
+from sqlalchemy import Executable, create_engine, func, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -67,6 +68,29 @@ def get_db() -> Iterator[Session]:
         yield session
     finally:
         session.close()
+
+
+@contextmanager
+def one_at_a_time(session: Session, name: str, seconds: int = 20) -> Iterator[None]:
+    """
+    Makes anyone else asking for the same name, including the other copy of the API, wait until this is done.
+    If it fails, whatever the session hadn't committed is undone.
+
+    :raises TimeoutError: If someone else still has it after this many seconds.
+    """
+    name = name[:64]  # MySQL's longest lock name
+    # The lock belongs to its connection, and the session changes connection each time it commits.
+    with session.get_bind().engine.connect() as connection:
+        if connection.scalar(select(func.get_lock(name, seconds))) != 1:
+            raise TimeoutError(f"Still waiting for {name.split('-')[0]} after {seconds} seconds")
+        try:
+            session.rollback()  # so we see what was saved while we waited
+            yield
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            connection.scalar(select(func.release_lock(name)))
 
 
 def to_utc_naive(value: datetime) -> datetime:

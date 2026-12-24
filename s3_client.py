@@ -108,6 +108,12 @@ class S3Client:
             Body=content,
         )
         
+    def move_object(self, key, new_key):
+        """Copies the object to its new key, then deletes the old one."""
+        bucket = self._settings.form_uploads_bucket
+        self._s3_client.copy_object(Bucket=bucket, Key=new_key, CopySource={"Bucket": bucket, "Key": key})
+        self.delete_object(key)
+
     def delete_object(self, key):
         return self._s3_client.delete_object(
             Bucket=self._settings.form_uploads_bucket, 

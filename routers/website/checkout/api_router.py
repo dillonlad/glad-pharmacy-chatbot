@@ -36,6 +36,7 @@ from database.models import (
     Products,
     StockStatus,
 )
+from live import announce
 from routers.website.checkout import paypal
 from routers.website.checkout.emails import send_order_received
 from routers.website.checkout.delivery import DeliverySettings, choose_delivery, delivery_options
@@ -417,6 +418,7 @@ def authorize_checkout_order(
         note += " Contains a pharmacy medicine: needs a pharmacist's approval before capture."
     order.events.append(OrderEvents(status=OrderStatus.AUTHORISED, actor="customer", note=note))
     db_session.commit()
+    announce("orders")
     db_session.refresh(order)
     # "We've received your order" email, after the response. Only here, on the first authorisation,
     # so a retry or double click doesn't send it twice.

@@ -246,6 +246,32 @@ class PrescriptionCollectionIn(SpamCheckFields, PrescriptionCollectionFields):
     """POST /website/prescription-collection: a patient's notice, with the website's anti-spam fields."""
 
 
+class CheckInIn(SpamCheckFields):
+    """POST /website/check-in: someone telling us they're in the shop. The postcode is optional; blank counts as missing."""
+
+    key: str = Field(max_length=200)  # from the QR code in the shop. Never stored.
+    name: str = Field(min_length=1, max_length=100)
+    postcode: Optional[str] = Field(default=None, pattern=UK_POSTCODE_PATTERN)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def tidy_name(cls, value):
+        return " ".join(value.split()) if isinstance(value, str) else value
+
+    @field_validator("postcode", mode="before")
+    @classmethod
+    def strip_postcode(cls, value):
+        return value.strip() or None if isinstance(value, str) else value
+
+    @field_validator("postcode")
+    @classmethod
+    def format_postcode(cls, value):
+        if value is None:
+            return None
+        compact = value.replace(" ", "").upper()
+        return f"{compact[:-3]} {compact[-3:]}"
+
+
 class WebsiteUserIn(BaseModel):
     """PUT /website/user: the customer's name, as they'd like us to use it."""
 

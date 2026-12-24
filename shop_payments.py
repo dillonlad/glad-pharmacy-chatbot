@@ -26,6 +26,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload
 
 from database.models import OrderEvents, OrderItems, Orders, OrderStatus, Products, QuestionnaireStatus, StockStatus
+from live import announce
 from routers.website.checkout import paypal
 from shop_charges import Charge, charge_for
 
@@ -107,6 +108,7 @@ def capture(db_session: Session, order_id: int, actor: str, out_of_stock: Option
         _mark_sent(order, set())
         _record(order, None, actor, "PayPal declined the payment. The customer hasn't been charged.")
         db_session.commit()
+        announce("orders")
         raise PaymentProblem(
             409, "PayPal declined the payment, so the customer hasn't been charged. Don't send the order. "
                  "Try again later, or cancel it.",
@@ -117,6 +119,7 @@ def capture(db_session: Session, order_id: int, actor: str, out_of_stock: Option
             _mark_sent(order, sent_ids)
             _record(order, None, actor, "Payment requested, but PayPal is still processing it. Don't send the order yet.")
         db_session.commit()
+        announce("orders")
         return Result(order, pending=True)
     if status != "COMPLETED":
         logger.error("Order %s: unexpected capture status %s", order.id, status)
@@ -141,6 +144,7 @@ def capture(db_session: Session, order_id: int, actor: str, out_of_stock: Option
             note += f" Not sent or charged for, as the questionnaire was rejected: {', '.join(item.product.name for item in declined)}."
     _record(order, OrderStatus.CAPTURED, actor, note)
     db_session.commit()
+    announce("orders")
     return Result(order, email=True)
 
 
@@ -175,6 +179,7 @@ def void(db_session: Session, order_id: int, actor: str, reason: str, out_of_sto
     order.status = released_as
     _record(order, released_as, actor, note)
     db_session.commit()
+    announce("orders")
     return Result(order, email=True)
 
 
@@ -199,6 +204,7 @@ def refund(db_session: Session, order_id: int, actor: str, reason: str) -> Resul
     if status in ("CANCELLED", "FAILED"):
         _record(order, None, actor, "PayPal couldn't make the refund, so the customer still has been charged.")
         db_session.commit()
+        announce("orders")
         raise PaymentProblem(409, "PayPal couldn't make the refund. Check this payment in PayPal, or try again later.")
     note = f"Order cancelled and £{amount:,.2f} refunded: {REASONS[reason]}."
     if status == "PENDING":
@@ -206,6 +212,7 @@ def refund(db_session: Session, order_id: int, actor: str, reason: str) -> Resul
     order.status = OrderStatus.REFUNDED
     _record(order, OrderStatus.REFUNDED, actor, note)
     db_session.commit()
+    announce("orders")
     return Result(order, email=True, pending=status == "PENDING")
 
 

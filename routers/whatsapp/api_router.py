@@ -3,6 +3,7 @@ import phonenumbers
 
 from routers.whatsapp.data_structures import Template, MessageRequest, ChannelsOut, MessagesOut, ChannelIn, CreateChannelOut, UpdateChannel
 from auth import verify_token
+from live import announce
 from whatsapp_client import WhatsAppClient
 from sqlalchemy import select, update
 
@@ -90,6 +91,7 @@ async def create_channel(
     )
     db_session.add(new_conversation)
     db_session.commit()
+    announce("whatsapp")
     new_row = new_conversation.id
 
     whatsapp_client = WhatsAppClient(db_session)

@@ -26,7 +26,13 @@ class WebpushClient:
         self._db_session = db_session
         self._settings = WebpushSettings()
 
-    def send_push(self, title, body, uri, sites=[]):
+    def send_push(self, title, body, uri, sites=[], alert=None, tag=None):
+        """
+        Notifies everyone linked to "all" or one of these sites, on each of their devices.
+
+        :param alert: "whatsapp", "collection" or "check-in" to also play that sound and keep the card up until it's dismissed.
+        :param tag: a newer card replaces the one with the same tag. The alert's own name if left out.
+        """
 
         stmt = (
             select(DashboardSubscriptions.endpoint, DashboardSubscriptions.p256dh, DashboardSubscriptions.auth)
@@ -54,10 +60,13 @@ class WebpushClient:
                         "title": title, 
                         "body": body,
                         "icon": "/notification.png",
-                        "url": uri
+                        "url": uri,
+                        "alert": alert,
+                        "tag": tag or alert,
                         }),
                     vapid_private_key=self._settings.private_key,
                     vapid_claims=self._settings.vapid_claims,
+                    timeout=10,
                 )
 
                 print(resp.text)

@@ -704,6 +704,36 @@ class PrescriptionCollections(Base):
     dt_created: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
 
 
+class CheckIns(Base):
+    """
+    People who've told us on the website that they're in the shop. Added by hand, not generated; created by
+    migrations/2026-12-23_create_check_ins.sql. Holds names and postcodes, like PrescriptionCollections.
+
+    collection_id is the prescription collection they came for, when we could find it. Each collection has at
+    most one check-in. timestamp is when they checked in and checkout_timestamp when they'd been served, both in
+    UTC; checkout_timestamp is null while they're waiting.
+    """
+
+    __tablename__ = 'check_ins'
+    __table_args__ = (
+        ForeignKeyConstraint(['collection_id'], ['prescription_collections.id'], ondelete='SET NULL', name='check_ins_collection_id'),
+        CheckConstraint("branch_name IN ('lowdham', 'calverton')", name='check_ins_branch'),
+        Index('check_ins_collection', 'collection_id', unique=True),
+        Index('check_ins_branch_timestamp', 'branch_name', 'timestamp'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    postcode: Mapped[Optional[str]] = mapped_column(String(10))
+    branch_name: Mapped[Branch] = mapped_column(
+        Enum(Branch, native_enum=False, length=20, values_callable=lambda e: [m.value for m in e])
+    )
+    collection_id: Mapped[Optional[int]] = mapped_column(Integer)
+    timestamp: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
+    checkout_timestamp: Mapped[Optional[datetime.datetime]] = mapped_column(TIMESTAMP)
+
+
 class CashSheets(Base):
     __tablename__ = 'cash_sheets'
 

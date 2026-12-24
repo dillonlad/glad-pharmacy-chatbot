@@ -1,3 +1,6 @@
+import asyncio
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, HTTPException, Request, Security, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer
@@ -17,12 +20,27 @@ from routers.staff import router as staff_router
 from routers.calendar.api_router import router as calendar_router
 from routers.passport.api_router import router as passport_router
 from routers.products.api_router import router as products_router
+from routers.metrics.api_router import router as metrics_router
+from routers.check_ins.api_router import router as check_ins_router
+from routers.kpis.api_router import router as kpis_router
 from routers.website.api_router import router as website_router
 
 
 from pydantic import BaseModel
 
 from auth import verify_token
+from sqs_client import start_listeners, stop_listeners
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """
+    Waits on the WhatsApp and voicemail queues while the API runs.
+    """
+
+    listeners = start_listeners()
+    yield
+    await asyncio.to_thread(stop_listeners, listeners)
 
 
 def create_app_uvicorn() -> FastAPI:
@@ -56,6 +74,7 @@ def create_app(logger: Logger = None) -> FastAPI:
         openapi_url=openapi_url,
         docs_url=docs_url,
         redoc_url=redoc_url,
+        lifespan=lifespan,
     )
 
     # Sort out logger.
@@ -80,6 +99,9 @@ def create_app(logger: Logger = None) -> FastAPI:
     app.include_router(calendar_router)
     app.include_router(passport_router)
     app.include_router(products_router)
+    app.include_router(metrics_router)
+    app.include_router(check_ins_router)
+    app.include_router(kpis_router)
     app.include_router(website_router)
 
     # Set CORS access (Allows access from a front-end hosted on a separate domain)

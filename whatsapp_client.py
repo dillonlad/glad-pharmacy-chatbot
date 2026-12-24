@@ -4,7 +4,6 @@ import json
 import re
 from pytz import utc
 import os
-import traceback
 import mimetypes
 from datetime import datetime
 from fastapi import HTTPException
@@ -12,8 +11,9 @@ from kms_client import KMSClient
 from sqlalchemy import case, func, insert, select, update
 from sqlalchemy.orm import Session
 
-from database import fetch_all, fetch_one
+from database import fetch_all, fetch_one, one_at_a_time
 from database.models import Conversations, Messages, WhatsappTemplates
+from live import announce
 from s3_client import S3Client, S3Settings
 from webpush_client import WebpushClient
 from logging import getLogger
@@ -176,6 +176,7 @@ class WhatsAppClient:
                 is_me=1,
             ))
             self._db_session.commit()
+            announce("whatsapp")
 
         else:
             raise HTTPException(status_code=500, detail="Failed to send WhatsApp message.")
@@ -284,6 +285,7 @@ class WhatsAppClient:
                 is_me=1,
             ))
             self._db_session.commit()
+            announce("whatsapp")
 
         else:
             raise HTTPException(status_code=500, detail="Failed to send WhatsApp message.")
@@ -395,8 +397,14 @@ class WhatsAppClient:
             on_wa = message["on_wa"]
 
         if mark_as_read is True:
-            self._db_session.execute(update(Conversations).where(Conversations.id == id).values(read=1))
+            opened = self._db_session.execute(
+                update(Conversations).where(Conversations.id == id, Conversations.read == 0).values(read=1)
+            )
             self._db_session.commit()
+            # Only if it was unread: dashboards fetch chats when told of a change, so telling them of every
+            # fetch would never end.
+            if opened.rowcount:
+                announce("whatsapp")
 
         if last_user_msg_dt is None:
             return {
@@ -490,12 +498,14 @@ class WhatsAppClient:
             .values(status=new_status, wamid=wamid, metadata_=metadata, update_timestamp=update_ts)
         )
         self._db_session.commit()
+        announce("whatsapp")
 
     def process_incoming_message(self, whatsapp_webhook_entry, message_id):
         """
         Processes a message eceived from WhatsApp as stored in SQS queue.
         :param whatsapp_webhook_entry: Dictionary containing WhatsApp webhook body stored in SQS.
         :param message_id: SNS message ID.
+        :raises Exception: If it couldn't be saved, so it stays in the queue and is tried again.
         """
         if "messages" not in whatsapp_webhook_entry["changes"][0]["value"]:
             self._logger.info("Other WhatsApp queued message")
@@ -517,7 +527,8 @@ class WhatsAppClient:
         wamid = message["id"]
         message_type = message.get("type", "text") 
 
-        try:
+        # So a message isn't saved twice, and a new customer doesn't get two conversations.
+        with one_at_a_time(self._db_session, f"whatsapp-{phone_number}"):
 
             # Check if this is a repeated SQS message
             existing_message = fetch_one(
@@ -640,12 +651,10 @@ class WhatsAppClient:
                     )
 
                 self._db_session.commit()
-            
-            webpush_client.send_push("New WhatsApp message", "You have received a new WhatsApp message from {}".format(profile_name), "/whatsapp")
-            
-            return {"statusCode": 200, "body": json.dumps({"message": "Message stored successfully"})}
 
-        except Exception as e:
-            self._db_session.rollback()
-            print(traceback.format_exc())
-            return {"statusCode": 500, "body": json.dumps({"error": str(e)})}
+        announce("whatsapp")
+        try:
+            webpush_client.send_push("New WhatsApp message", "You have received a new WhatsApp message from {}".format(profile_name), "/whatsapp", sites=["lowdham", "calverton"], alert="whatsapp")
+        except Exception as error:
+            # It's saved, so it mustn't go back in the queue.
+            self._logger.error("Push notification failed: %s", type(error).__name__)

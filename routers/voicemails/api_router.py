@@ -9,6 +9,7 @@ from sqlalchemy import update
 
 from database.models import Voicemails
 from auth import verify_token
+from live import announce
 from routers.voicemails.data_structures import (
     NoteAuthorsOut, TranscriptionOut, VoicemailNoteIn, VoicemailNoteOut, VoicemailNotesOut, VoicemailOut, VoicemailPdfOut,
     VoicemailRecordingOut,
@@ -200,8 +201,12 @@ async def mark_voicemail_read(
     # Looked up first: MySQL's update count leaves out rows that were already read.
     if db_session.get(Voicemails, voicemail_id) is None:
         raise HTTPException(status_code=404, detail=NO_VOICEMAIL)
-    db_session.execute(update(Voicemails).where(Voicemails.id == voicemail_id).values(read=1))
+    marked = db_session.execute(
+        update(Voicemails).where(Voicemails.id == voicemail_id, Voicemails.read == 0).values(read=1)
+    )
     db_session.commit()
+    if marked.rowcount:
+        announce("voicemails")
     unread_voicemails = voicemail_manager.get_all_unread_voicemails()
 
     return {

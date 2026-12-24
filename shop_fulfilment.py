@@ -16,6 +16,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from database.models import DeliveryService, Fulfilment, OrderStatus
+from live import announce
 from shop_payments import PaymentProblem, Result, _locked_order, _record
 
 SERVICE_NAMES = {
@@ -47,6 +48,7 @@ def dispatch(db_session: Session, order_id: int, actor: str, tracking_number: Op
         note += " No tracking number given."
     _record(order, OrderStatus.DISPATCHED, actor, note)
     db_session.commit()
+    announce("orders")
     return Result(order, email=True)
 
 
@@ -60,6 +62,7 @@ def ready(db_session: Session, order_id: int, actor: str) -> Result:
     order.status = OrderStatus.READY_FOR_COLLECTION
     _record(order, OrderStatus.READY_FOR_COLLECTION, actor, f"Ready to collect from {order.branch.value.title()}.")
     db_session.commit()
+    announce("orders")
     return Result(order, email=True)
 
 
@@ -74,6 +77,7 @@ def collected(db_session: Session, order_id: int, actor: str) -> Result:
     order.status = OrderStatus.COMPLETED
     _record(order, OrderStatus.COMPLETED, actor, "Collected by the customer.")
     db_session.commit()
+    announce("orders")
     return Result(order)
 
 

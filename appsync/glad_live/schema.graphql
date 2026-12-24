@@ -1,0 +1,40 @@
+# glad-live: tells open staff dashboards that something changed, so they fetch it from the API.
+# Messages say what changed and nothing about whom, and aren't stored.
+# Sign-in: AWS IAM by default, so anything unmarked is for the API only. Staff (Cognito) can only listen.
+
+enum Topic {
+  orders
+  voicemails
+  collections
+  whatsapp
+  repeat_signups
+  contact_forms
+  check_ins
+}
+
+type Change @aws_iam @aws_cognito_user_pools(cognito_groups: ["lowdham", "calverton", "glad_admin", "test"]) {
+  changed: Topic!
+  at: AWSDateTime!
+}
+
+type Query {
+  # GraphQL needs at least one query. Not used, and always null.
+  unused: String
+}
+
+type Mutation {
+  announce(changed: Topic!): Change
+}
+
+type Subscription {
+  # Every topic, or just one. The sender must ask for changed and at, or listeners get nulls.
+  onChange(changed: Topic): Change
+    @aws_subscribe(mutations: ["announce"])
+    @aws_cognito_user_pools(cognito_groups: ["lowdham", "calverton", "glad_admin", "test"])
+}
+
+schema {
+  query: Query
+  mutation: Mutation
+  subscription: Subscription
+}

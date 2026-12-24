@@ -5,14 +5,14 @@ from pydantic_settings import BaseSettings
 from sqlalchemy import func, insert, select, update
 from sqlalchemy.orm import Session
 
-from database import fetch_all
+from database import fetch_all, one_at_a_time
 from database.models import DashboardSites, TranscriptionJobs, VoicemailInboxes, Voicemails
+from live import announce
 from s3_client import S3Client, S3Settings
 from email import policy
 from email.parser import BytesParser
 import re
 from logging import getLogger
-import traceback
 from datetime import datetime
 from pytz import utc
 from webpush_client import WebpushClient
@@ -26,8 +26,9 @@ class VoicemailSettings(BaseSettings):
     sender_email: str = "voicemail@cloudtelecomservices.co.uk"
     s3_bucket: str = "glad-voicemail"
     s3_prefix: str = "unhandled"
+    other_prefix: str = "not-voicemails"  # emails from the phone company that aren't voicemails
     subject_format: str = "V-Mail from {caller_id} {phone_number} to {inbox} {extension}"
-    subject_re_patterns: str = r"V-Mail from (.+?) (anonymous|[\d\s\+]+) to (.+) (\S+)$"
+    subject_re_patterns: str = r"V-Mail from (.+?) (anonymous|[\d\s\+()-]+) to (.+) (\S+)$"
     silent_push: bool = False
     # How long a link from get_recording works for. Short: the dialog asks for a new one when it's opened.
     recording_link_seconds: int = 3600
@@ -43,6 +44,11 @@ class RecordingNotFound(Exception):
 
 class VoicemailNotFound(Exception):
     """No voicemail has that id."""
+
+
+class VoicemailNotUnderstood(Exception):
+    """It's a voicemail, but we can't tell who it's for or it has no recording. The email stays in S3."""
+
 
 class VoicemailManager:
 
@@ -204,92 +210,90 @@ class VoicemailManager:
 
             return None, None, None, None
 
+    def process_voicemail(self, key):
+        """
+        Saves the voicemail in one email and tells its branch. Safe to repeat: one that's already saved is skipped.
+
+        :param key: The email's S3 key, in the unhandled folder.
+        :raises Exception: If it couldn't be saved. The email stays where it is, to be tried again.
+        """
+
+        with one_at_a_time(self._db_session, "voicemails"):
+            try:
+                email_bytes = self._s3_client.get_object(key=key)["Body"].read()
+            except ClientError as error:
+                if error.response["Error"]["Code"] == "NoSuchKey":
+                    return  # already handled
+                raise
+
+            msg = BytesParser(policy=policy.default).parsebytes(email_bytes)
+            subject = str(msg["subject"] or "").strip()
+            recordings = [part for part in msg.iter_attachments() if part.get_filename()]
+            if not subject.startswith("V-Mail") and not recordings:
+                self._s3_client.move_object(key, f"{self._settings.other_prefix}/{key.split('/')[-1]}")
+                return
+
+            _, phone_number, _, extension = self.process_subject(subject)
+            if extension is None:
+                raise VoicemailNotUnderstood("The subject isn't in the usual form")
+            if not recordings:
+                raise VoicemailNotUnderstood("There's no recording")
+            inbox = next(
+                (inbox for inbox in fetch_all(self._db_session, (
+                    select(VoicemailInboxes.id, VoicemailInboxes.extension, DashboardSites.name.label("site_name"))
+                    .join(DashboardSites, VoicemailInboxes.site_id == DashboardSites.id)
+                )) if str(inbox["extension"]) == extension.lstrip("0") or str(inbox["extension"]) == extension),
+                None,
+            )
+            if inbox is None:
+                raise VoicemailNotUnderstood(f"No inbox has extension {extension}")
+
+            added = 0
+            for recording in recordings:
+                attachment_key = f"attachments/{extension}/{recording.get_filename()}"
+                # Each recording's name is unique. The phone company sometimes sends one twice.
+                if self._db_session.scalar(select(Voicemails.id).where(Voicemails.filename == attachment_key).limit(1)):
+                    continue
+                self._s3_client.put_object(key=attachment_key, content=recording.get_payload(decode=True))
+                self._db_session.execute(insert(Voicemails).values(
+                    inbox_id=inbox["id"],
+                    number=phone_number,
+                    filename=attachment_key,
+                    presigned_url=self._s3_client.get_form_presigned_url(attachment_key),
+                ))
+                added += 1
+            self._db_session.commit()
+            self._s3_client.delete_object(key)
+
+        if added == 0:
+            return
+        announce("voicemails")
+        if self._settings.silent_push:
+            return
+        try:
+            WebpushClient(db_session=self._db_session).send_push(
+                "You have a new voicemail" if added == 1 else "You have new voicemails",
+                "Please open the dashboard and listen.",
+                "/voicemails",
+                sites=[inbox["site_name"]],
+            )
+        except Exception as error:
+            # It's saved, so it mustn't be tried again.
+            self._logger.error("Push notification failed: %s", type(error).__name__)
+
     def scan_voicemails(self):
         """
-        Scan for new voicemails in unhandled folder in s3.
+        Saves any voicemails still in the unhandled folder. The queue normally gets there first; this is the backup.
         """
 
-        voicemails = self._s3_client.list_all_objects(self._settings.s3_prefix)
-        self._logger.debug(voicemails)
-
-        webpush_client = WebpushClient(db_session=self._db_session)
-
-        if len(voicemails) == 0:
-            self._db_session.close()
-            return
-        
-        inboxes = fetch_all(self._db_session, (
-            select(
-                DashboardSites.name.label("site_name"),
-                VoicemailInboxes.id,
-                VoicemailInboxes.site_id,
-                VoicemailInboxes.extension,
-                VoicemailInboxes.name,
-                VoicemailInboxes.s3_prefix,
-            )
-            .join(DashboardSites, VoicemailInboxes.site_id == DashboardSites.id)
-        ))
-
-        site_voicemails = {
-            _inbox["site_name"]: 0
-            for _inbox in inboxes
-        }
-        for voicemail_key in voicemails:
-
-            email_obj = self._s3_client.get_object(key=voicemail_key)
-            if email_obj:
-                email_bytes = email_obj["Body"].read()
-                # Parse the email
-                msg = BytesParser(policy=policy.default).parsebytes(email_bytes)
-                self._logger.debug(msg["subject"], msg["from"])
-                caller_id, phone_number, inbox, extension = self.process_subject(msg["subject"])
-                if caller_id is None:
-                    self._logger.debug("caller id is none")
-                    continue
-                # Extract attachments
-                for part in msg.iter_attachments():
-                    filename = part.get_filename()
-                    self._logger.debug("filename", filename)
-                    if filename:
-                        attachment_content = part.get_payload(decode=True)
-                        # Save attachment to S3
-                        attachment_key = f"attachments/{extension}/{filename}"
-                        self._s3_client.put_object(
-                            key=attachment_key,
-                            content=attachment_content
-                        )
-                        presigned_url = self._s3_client.get_form_presigned_url(attachment_key)
-                        voicemail_inbox = next((_inbox for _inbox in inboxes if int(_inbox["extension"]) == int(extension)), None)
-                        if voicemail_inbox is None:
-                            self._logger.debug("Couldn't find inbox")
-                            continue
-
-                        site_voicemails[voicemail_inbox["site_name"]] += 1
-                        self._db_session.execute(insert(Voicemails).values(
-                            inbox_id=voicemail_inbox["id"],
-                            number=phone_number,
-                            filename=attachment_key,
-                            presigned_url=presigned_url,
-                        ))
-                        self._db_session.commit()
-                        self._logger.debug(f"Saved attachment: {filename} to glad-voicemail")
-            
-            self._s3_client.delete_object(voicemail_key)
-
-        if self._settings.silent_push is True:
-            self._db_session.close()
-            return
-        
-        for _site in site_voicemails:
-            if site_voicemails[_site] > 0:
+        try:
+            for key in self._s3_client.list_all_objects(self._settings.s3_prefix):
                 try:
-                    webpush_client.send_push(
-                        "You have new voicemails",
-                        f"You have {site_voicemails[_site]} new voicemails. Please open the dashboard and check.",
-                        "/voicemails",
-                        sites=[_site],
-                    )
-                except:
-                    self._logger.exception(traceback.format_exc())
+                    self.process_voicemail(key)
+                except Exception as error:
+                    # The error's own text can hold the caller's number.
+                    reason = error if isinstance(error, VoicemailNotUnderstood) else type(error).__name__
+                    self._logger.error("Voicemail email %s not saved: %s", key, reason)
+        finally:
+            self._db_session.close()
 
-        self._db_session.close()

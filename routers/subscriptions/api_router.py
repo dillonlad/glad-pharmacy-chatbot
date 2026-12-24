@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from auth import verify_token
 from cognito_user import CognitoUser
 import json
-from sqlalchemy import insert, select
+from sqlalchemy import insert, select, update
 
 from database import fetch_one
 from database.models import DashboardSubscriptions
@@ -25,10 +25,18 @@ async def subscribe_device(
     # Check if the subscription already exists
     existing_sub = fetch_one(
         db_session,
-        select(DashboardSubscriptions.id).where(DashboardSubscriptions.endpoint == params.endpoint),
+        select(DashboardSubscriptions.id, DashboardSubscriptions.sub).where(DashboardSubscriptions.endpoint == params.endpoint),
     )
 
     if existing_sub:
+        if existing_sub["sub"] != user.sub:
+            # Someone else has signed in on this computer: it gets their branch's notifications now.
+            db_session.execute(
+                update(DashboardSubscriptions)
+                .where(DashboardSubscriptions.id == existing_sub["id"])
+                .values(sub=user.sub)
+            )
+            db_session.commit()
         return {"success": True, "message": "Already subscribed"}
 
     # Insert new subscription

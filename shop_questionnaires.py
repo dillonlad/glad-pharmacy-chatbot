@@ -17,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from database.models import OrderItems, OrderItemsQuestionnaire, Orders, OrderStatus, QuestionnaireStatus
+from live import announce
 from shop_payments import PaymentProblem, Result, _locked_order, _record
 
 ANSWERS = (
@@ -80,4 +81,5 @@ def review(db_session: Session, order_id: int, product_id: int, actor: str, deci
         order.approved_by = actor
         order.approved_at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     db_session.commit()
+    announce("orders")
     return Result(order), questionnaire_out(item)

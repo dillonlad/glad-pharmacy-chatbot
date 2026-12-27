@@ -19,6 +19,14 @@ from webpush_client import WebpushClient
 from logging import getLogger
 
 
+# Templates approved with numbered blanks ({{1}}, {{2}}) rather than named ones: the name staff and
+# whatsapp_templates.params use for each blank, in order. These were approved as en_GB, the older ones as en.
+NUMBERED_TEMPLATES = {
+    "query_update_v2": ("user_name", "response"),
+    "patient_question_v2": ("user_name", "question"),
+}
+
+
 class WhatsAppSettings(BaseSettings):
 
     class Config:
@@ -26,7 +34,9 @@ class WhatsAppSettings(BaseSettings):
         case_sensitive = False
 
     phone_number_id: str
-    meta_api_version: str = "v20.0"
+    # Meta retires each version after about two years: see developers.facebook.com/docs/graph-api/changelog/versions.
+    # v20.0 ended in September 2026 and v23.0 ends in October 2027. AWS refused v24.0 and later in December 2026.
+    meta_api_version: str = "v23.0"
     s3_bucket_name: str = "glad-whatsapp"
     push_notifs: bool = True
 
@@ -107,6 +117,46 @@ class WhatsAppClient:
             wording.replace("\\n", "\n"),
         )
 
+    @staticmethod
+    def _tidy_blanks(components):
+        """
+        The components with blanks WhatsApp accepts: it refuses line breaks, runs of spaces and empty values.
+
+        :raises HTTPException: If something staff should have typed is empty.
+        """
+
+        tidied = []
+        for component in components:
+            parameters = []
+            for parameter in component["parameters"]:
+                value = " ".join(str(parameter["text"] or "").split())
+                if not value and parameter["parameter_name"] == "user_name":
+                    value = "there"  # "Hi there," for someone without a name
+                if not value:
+                    raise HTTPException(status_code=422, detail="Fill in every part of the template.")
+                parameters.append({**parameter, "text": value})
+            tidied.append({**component, "parameters": parameters})
+        return tidied
+
+    @staticmethod
+    def _template_payload(template_name, components):
+        """The template as WhatsApp wants it, from components with named blanks."""
+
+        names = NUMBERED_TEMPLATES.get(template_name)
+        payload = {"language": {"code": "en_GB" if names else "en"}, "name": template_name}
+        if names:
+            values = {
+                parameter["parameter_name"]: parameter["text"]
+                for component in components or []
+                for parameter in component["parameters"]
+            }
+            if set(values) != set(names):
+                raise HTTPException(status_code=422, detail="Fill in every part of the template.")
+            components = [{"type": "body", "parameters": [{"type": "text", "text": values[name]} for name in names]}]
+        if components is not None:
+            payload["components"] = components
+        return payload
+
     def send_template_message(
             self, 
             conversation_id, 
@@ -136,6 +186,10 @@ class WhatsAppClient:
         if template is None:
             raise HTTPException(status_code=404, detail="No template.")
 
+        if components is not None:
+            components = self._tidy_blanks(components)
+        template_payload = self._template_payload(template_name, components)
+
         # What the patient will read, kept encrypted like any other message. Done before sending,
         # so a problem here can't leave a sent message unrecorded.
         message = self._template_text(template["message_preview"], components)
@@ -143,10 +197,6 @@ class WhatsAppClient:
 
         recipient = conversation["phone_number"]
 
-        template_payload = {"language": {"code": "en"}, "name": template_name}
-        if components is not None:
-            template_payload["components"] = components
-        
         # Construct the message payload
         message_payload = {
             "messaging_product": "whatsapp",
@@ -232,7 +282,7 @@ class WhatsAppClient:
 
             return self.send_template_message(
                 conversation_id,
-                "query_update",
+                "query_update_v2",
                 previous_messages=previous_messages,
                 conversation=conversation,
                 components=[
@@ -440,7 +490,12 @@ class WhatsAppClient:
 
         status_update = whatsapp_webhook_entry["changes"][0]["value"]["statuses"][0]
         wamid = status_update.get("id", None)
-        recipient_phone_number = status_update["recipient_id"]
+        new_status = status_update["status"]
+        # A refused message comes back with the number as we sent it, with a +. We keep numbers without one.
+        recipient_phone_number = re.sub(r"\D", "", str(status_update["recipient_id"]))
+        errors = status_update.get("errors") or []
+        if new_status.lower() == "failed":
+            self._logger.error("WhatsApp didn't deliver a message: error %s", ", ".join(str(error.get("code")) for error in errors) or "unknown")
 
         message_columns = select(Messages.id, Messages.metadata_.label("metadata"), Messages.update_timestamp)
         # The latest message we sent to this phone number.
@@ -457,16 +512,18 @@ class WhatsAppClient:
             if message is None:
                 message = fetch_one(self._db_session, latest_sent_to_number)
             if message is None:
-                self._logger.debug("No message found")
+                self._logger.warning("No message found for a WhatsApp %s update", new_status)
                 return
         else:
-            message = fetch_one(self._db_session, latest_sent_to_number.where(Messages.type == "template"))
+            # Refused before WhatsApp gave it an id, so it can't be a message that has one.
+            message = fetch_one(
+                self._db_session, latest_sent_to_number.where(Messages.type == "template", Messages.wamid.is_(None))
+            )
             if message is None:
-                self._logger.debug("No template message found")
+                self._logger.warning("No template found for a WhatsApp %s update", new_status)
                 return
         
         update_ts = int(status_update["timestamp"])
-        new_status = status_update["status"]
 
         previous_update = message["update_timestamp"]
         if previous_update is not None and previous_update > update_ts:
@@ -477,8 +534,12 @@ class WhatsAppClient:
             
             # The JSON column comes back already decoded.
             metadata = dict(message["metadata"]) if message["metadata"] is not None else {}
-            metadata["failed_reason"] = status_update["errors"]
-            message_undeliverable_error = next((err for err in status_update["errors"] if err.get("code", None) == 131026), None)
+            # The dashboard shows the title. A refused message only has a message, like "(#132000) Number of...".
+            metadata["failed_reason"] = [
+                {**error, "title": error.get("title") or re.sub(r"^\(#\d+\)\s*", "", error.get("message") or "")}
+                for error in errors
+            ]
+            message_undeliverable_error = next((error for error in errors if str(error.get("code")) == "131026"), None)
 
             if message_undeliverable_error is not None:
 

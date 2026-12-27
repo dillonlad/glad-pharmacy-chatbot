@@ -29,6 +29,7 @@ from database.models import OrderEvents, OrderItems, Orders, OrderStatus, Produc
 from live import announce
 from routers.website.checkout import paypal
 from shop_charges import Charge, charge_for
+from shop_coupons import return_coupon
 
 logger = getLogger("fastapi")
 
@@ -177,6 +178,7 @@ def void(db_session: Session, order_id: int, actor: str, reason: str, out_of_sto
         names = ", ".join(item.product.name for item in order.items if item.item_id in out_of_stock)
         note += f" Marked out of stock in the shop: {names}."
     order.status = released_as
+    return_coupon(db_session, order)
     _record(order, released_as, actor, note)
     db_session.commit()
     announce("orders")

@@ -379,8 +379,7 @@ class Coupons(Base):
 
     A coupon applies when it is active, not expired, the order subtotal is at least min_spend,
     it has been used fewer than max_uses times, and (if one_per_customer) the email hasn't used
-    it before. Uses are counted from orders, not stored: an order counts unless its status is
-    CANCELLED, VOIDED or EXPIRED.
+    it before. Uses are counted in coupon_uses. See shop_coupons.py.
     """
 
     __tablename__ = 'coupons'
@@ -399,9 +398,55 @@ class Coupons(Base):
     min_spend: Mapped[Optional[decimal.Decimal]] = mapped_column(DECIMAL(10, 2))  # NULL = no minimum
     max_uses: Mapped[Optional[int]] = mapped_column(Integer)  # NULL = unlimited
     one_per_customer: Mapped[bool] = mapped_column(Boolean, server_default=text('0'))  # by email
+    exclusive: Mapped[bool] = mapped_column(Boolean, server_default=text('0'))  # can't be combined with another coupon
     active: Mapped[bool] = mapped_column(Boolean, server_default=text('1'))
 
-    orders: Mapped[List['Orders']] = relationship('Orders', back_populates='coupon')
+
+class CouponUses(Base):
+    """
+    How many times each customer has used each coupon. Added by hand, not generated; created by
+    migrations/2026-12-24_create_coupon_uses.sql. A use is added once the customer's payment is authorised, and
+    taken off again if the order is VOIDED or EXPIRED. email_address is lower case.
+    """
+
+    __tablename__ = 'coupon_uses'
+    __table_args__ = (
+        Index('coupon_uses_coupon_email', 'coupon_id', 'email_address', unique=True),
+        ForeignKeyConstraint(['coupon_id'], ['coupons.id'], ondelete='CASCADE', name='coupon_uses_coupon_id'),
+        CheckConstraint('number_uses > 0', name='coupon_uses_positive'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    coupon_id: Mapped[int] = mapped_column(Integer)
+    email_address: Mapped[str] = mapped_column(String(254))
+    number_uses: Mapped[int] = mapped_column(Integer, server_default=text('1'))
+
+
+class OrderCoupons(Base):
+    """
+    The coupons applied to each order (one at most, for now). Added by hand, not generated; created by
+    migrations/2026-12-24_create_order_coupons.sql. code and the discount are as they were at checkout, so an
+    order still shows its coupon if the coupon changes or is deleted (coupon_id is then NULL).
+    """
+
+    __tablename__ = 'order_coupons'
+    __table_args__ = (
+        Index('order_coupons_order_coupon', 'order_id', 'coupon_id', unique=True),
+        Index('order_coupons_coupon_id', 'coupon_id'),
+        ForeignKeyConstraint(['order_id'], ['orders.id'], ondelete='CASCADE', name='order_coupons_order_id'),
+        ForeignKeyConstraint(['coupon_id'], ['coupons.id'], ondelete='SET NULL', name='order_coupons_coupon_id'),
+        _SHOP_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    order_id: Mapped[int] = mapped_column(Integer)
+    coupon_id: Mapped[Optional[int]] = mapped_column(Integer)
+    code: Mapped[str] = mapped_column(String(50))
+    discount_percent: Mapped[decimal.Decimal] = mapped_column(DECIMAL(5, 2))
+    discount_amount: Mapped[decimal.Decimal] = mapped_column(DECIMAL(10, 2))  # off the items, in GBP
+
+    order: Mapped['Orders'] = relationship('Orders', back_populates='coupons')
 
 
 class Orders(Base):
@@ -470,8 +515,7 @@ class Orders(Base):
     requires_approval: Mapped[bool] = mapped_column(Boolean, server_default=text('0'))
     approved_by: Mapped[Optional[str]] = mapped_column(String(255))
     approved_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
-    # Totals, fixed at checkout
-    coupon_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey('coupons.id', ondelete='SET NULL'))
+    # Totals, fixed at checkout. (The table also has a coupon_id column, replaced by order_coupons.)
     subtotal: Mapped[decimal.Decimal] = mapped_column(DECIMAL(10, 2))  # sum of order_items before the coupon
     discount: Mapped[decimal.Decimal] = mapped_column(DECIMAL(10, 2), server_default=text('0.00'))  # coupon amount in GBP
     delivery_charge: Mapped[decimal.Decimal] = mapped_column(DECIMAL(10, 2), server_default=text('0.00'))
@@ -485,7 +529,9 @@ class Orders(Base):
         TIMESTAMP, server_default=text('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP')
     )
 
-    coupon: Mapped[Optional['Coupons']] = relationship('Coupons', back_populates='orders')
+    coupons: Mapped[List['OrderCoupons']] = relationship(
+        'OrderCoupons', back_populates='order', cascade='all, delete-orphan'
+    )
     items: Mapped[List['OrderItems']] = relationship(
         'OrderItems', back_populates='order', cascade='all, delete-orphan'
     )

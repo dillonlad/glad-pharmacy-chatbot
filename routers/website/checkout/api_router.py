@@ -28,6 +28,7 @@ from database import get_db
 from database.models import (
     DeliveryService,
     Fulfilment,
+    OrderCoupons,
     OrderEvents,
     OrderItems,
     OrderItemsQuestionnaire,
@@ -37,14 +38,18 @@ from database.models import (
     StockStatus,
 )
 from live import announce
+from shop_coupons import CouponProblem, check_coupon, use_coupon
 from routers.website.checkout import paypal
 from routers.website.checkout.emails import send_order_received
 from routers.website.checkout.delivery import DeliverySettings, choose_delivery, delivery_options
 from routers.website.checkout.data_structures import (
     AuthorizeOut,
+    BasketIn,
     CheckoutIn,
     CheckoutLineOut,
     CheckoutOrderOut,
+    CouponCheckIn,
+    CouponCheckOut,
     DeliveryOptionOut,
     DeliveryQuoteIn,
     DeliveryQuoteOut,
@@ -102,7 +107,11 @@ def _paypal_order_body(order: Orders, lines: list[tuple[Products, int, Decimal]]
         "description": f"{brand_name} order {order.id}",
         "amount": {
             **_money(order.total),
-            "breakdown": {"item_total": _money(order.subtotal), "shipping": _money(order.delivery_charge)},
+            "breakdown": {
+                "item_total": _money(order.subtotal),
+                "shipping": _money(order.delivery_charge),
+                **({"discount": _money(order.discount)} if order.discount else {}),
+            },
         },
         "items": [
             {
@@ -136,7 +145,7 @@ def _paypal_order_body(order: Orders, lines: list[tuple[Products, int, Decimal]]
 
 
 def _price_basket(
-    params: CheckoutIn | DeliveryQuoteIn, db_session: Session, need_questionnaires: bool = False
+    params: CheckoutIn | BasketIn, db_session: Session, need_questionnaires: bool = False
 ) -> list[tuple[Products, int, Decimal]]:
     """Each line as (product, quantity, unit price now). 409 with every problem if any line can't be ordered.
     Availability is the product's `stock` flag only: stock_quantity isn't maintained yet, so it's not checked.
@@ -200,6 +209,32 @@ def delivery_quote(params: DeliveryQuoteIn, db_session: Session = Depends(get_db
     )
 
 
+def _coupon_refused(problem: CouponProblem) -> HTTPException:
+    """`coupon` says why, so the website can show the message beside the code."""
+    return HTTPException(status_code=409, detail={"message": problem.message, "coupon": problem.problem})
+
+
+@router.post("/coupon", response_model=CouponCheckOut)
+def check_coupon_code(params: CouponCheckIn, db_session: Session = Depends(get_db)):
+    """Whether a coupon can be used on this basket, and what it takes off. Doesn't use it: that happens once
+    the order is paid for. 409 if it can't be used, where `coupon` is not_found, expired, used_up,
+    already_used or min_spend."""
+
+    lines = _price_basket(params, db_session)
+    subtotal = sum((unit_price * quantity for _, quantity, unit_price in lines), ZERO)
+    try:
+        coupon, discount = check_coupon(db_session, params.code, subtotal, params.email)
+    except CouponProblem as problem:
+        raise _coupon_refused(problem)
+    return CouponCheckOut(
+        code=coupon.name,
+        discount_percent=coupon.discount,
+        one_per_customer=coupon.one_per_customer,
+        subtotal=subtotal,
+        discount=discount,
+    )
+
+
 @router.post("/order", response_model=CheckoutOrderOut, status_code=201)
 def create_checkout_order(params: CheckoutIn, db_session: Session = Depends(get_db)):
     """Prices the basket, saves a PENDING order and creates its PayPal order (intent AUTHORIZE).
@@ -212,6 +247,13 @@ def create_checkout_order(params: CheckoutIn, db_session: Session = Depends(get_
     }
 
     subtotal = sum((unit_price * quantity for _, quantity, unit_price in lines), ZERO)
+    coupon, discount = None, ZERO
+    if params.coupon_code:
+        try:
+            coupon, discount = check_coupon(db_session, params.coupon_code, subtotal, params.email)
+        except CouponProblem as problem:
+            raise _coupon_refused(problem)
+    # Free delivery goes by the price before the coupon, as in the delivery quote.
     delivery_charge, delivery_service, delivery_label = ZERO, None, None
     if params.fulfilment == Fulfilment.DELIVERY:
         option = choose_delivery(subtotal, params.shipping_address.postcode, params.delivery_service)
@@ -223,7 +265,7 @@ def create_checkout_order(params: CheckoutIn, db_session: Session = Depends(get_
                 detail={"message": "Choose how you'd like your order delivered.", "choose_delivery": True},
             )
         delivery_charge, delivery_service, delivery_label = option.charge, option.service, option.label
-    total = subtotal + delivery_charge
+    total = subtotal - discount + delivery_charge
     requires_approval = any(product.pharmacy_only for product, _, _ in lines)
 
     shipping, billing = params.shipping_address, params.billing_address
@@ -250,11 +292,17 @@ def create_checkout_order(params: CheckoutIn, db_session: Session = Depends(get_
         branch=params.branch,
         requires_approval=requires_approval,
         subtotal=subtotal,
-        discount=ZERO,
+        discount=discount,
         delivery_charge=delivery_charge,
         delivery_service=delivery_service,
         total=total,
     )
+    if coupon:
+        order.coupons = [
+            OrderCoupons(
+                coupon_id=coupon.id, code=coupon.name, discount_percent=coupon.discount, discount_amount=discount
+            )
+        ]
     order.items = [
         OrderItems(
             item_id=product.id,
@@ -272,6 +320,8 @@ def create_checkout_order(params: CheckoutIn, db_session: Session = Depends(get_
     ]
     red_flags = [product.name for product, _, _ in lines if product.pharmacy_only and questionnaires[product.id].has_red_flags]
     note = "Order placed on the website; waiting for PayPal approval." + (f" Delivery: {delivery_label}." if delivery_label else "")
+    if coupon:
+        note += f" Coupon {coupon.name}: £{discount:,.2f} off."
     if red_flags:
         note += " Red flag symptoms reported for: " + ", ".join(red_flags) + ". A pharmacist must review urgently."
     order.events = [OrderEvents(status=OrderStatus.PENDING, actor="customer", note=note)]
@@ -306,6 +356,8 @@ def create_checkout_order(params: CheckoutIn, db_session: Session = Depends(get_
             for product, quantity, unit_price in lines
         ],
         subtotal=subtotal,
+        discount=discount,
+        coupon_code=coupon.name if coupon else None,
         delivery_charge=delivery_charge,
         total=total,
         requires_approval=requires_approval,
@@ -406,6 +458,20 @@ def authorize_checkout_order(
             detail={
                 "message": "Sorry, something in your basket sold out while you were paying. We've cancelled the payment, so you haven't been charged.",
                 "lines": [LineProblem(product_id=pid, problem="out_of_stock").model_dump() for pid in sold_out],
+            },
+        )
+
+    # Counted here, once they've paid, so an abandoned basket doesn't use the coupon up.
+    try:
+        use_coupon(db_session, order)
+    except CouponProblem as problem:
+        _void(order, authorization["id"], f"Coupon couldn't be used any more ({problem.problem}); payment voided.")
+        db_session.commit()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": f"{problem.message} We've cancelled the payment, so you haven't been charged.",
+                "coupon": problem.problem,
             },
         )
 

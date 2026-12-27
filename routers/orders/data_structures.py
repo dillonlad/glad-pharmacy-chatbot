@@ -34,6 +34,14 @@ class ShopOrderEventOut(BaseModel):
     created: datetime  # UTC
 
 
+class ShopOrderCouponOut(BaseModel):
+    """A coupon applied to an order, as it was at checkout."""
+
+    code: str
+    discount_percent: Decimal
+    discount_amount: Decimal  # off the whole order; less is taken off if some items aren't sent
+
+
 class ShopOrderOut(BaseModel):
     """An order from the website shop. Addresses are lines ready to show."""
 
@@ -50,6 +58,7 @@ class ShopOrderOut(BaseModel):
     approved_at: Optional[datetime]
     subtotal: Decimal
     discount: Decimal
+    coupons: list[ShopOrderCouponOut]
     delivery_charge: Decimal
     total: Decimal  # what PayPal held at checkout
     amount_taken: Optional[Decimal]  # what the customer paid, once the payment's taken: less if items ran out

@@ -110,13 +110,18 @@ def _address_lines(name, line_1, line_2, town, city, postcode) -> list[str]:
 
 
 def _vat_included(order: Orders, items: Optional[list[OrderItems]] = None) -> Decimal:
-    """VAT inside the item prices (prices include VAT at each product's rate). `items`: all of them by default."""
+    """
+    VAT inside the item prices, after any coupon (prices include VAT at each product's rate, and a coupon takes the
+    same share off each). `items`: all of them by default.
+    """
     total = Decimal("0")
     for item in order.items if items is None else items:
         line = item.unit_price * item.quantity
         rate = item.vat_rate or Decimal("0")
         if rate:
             total += line * rate / (100 + rate)
+    if order.discount and order.subtotal:
+        total *= 1 - order.discount / order.subtotal
     return total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
@@ -253,6 +258,7 @@ def order_received_email(order: Orders) -> Email:
     service = _value(order.delivery_service)
     branch = BRANCHES.get(_value(order.branch), BRANCHES[Branch.LOWDHAM.value])
     vat = _vat_included(order)
+    discount_text = f"  Discount  -{_money(order.discount)}\n" if order.discount else ""
 
     if delivery:
         service_label = DELIVERY_LABELS[DeliveryService(service)][0] if service else "Delivery"
@@ -329,6 +335,7 @@ def order_received_email(order: Orders) -> Email:
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
   {_item_rows(order)}
   {_sum_row("Subtotal", _money(order.subtotal))}
+  {_sum_row("Discount", f"-{_money(order.discount)}") if order.discount else ""}
   {_sum_row(delivery_row[0], delivery_row[1])}
   {_sum_row("Total", _money(order.total), strong=True)}
   <tr><td colspan="2" style="font-family:{FONT};padding:4px 0 0;font-size:13px;line-height:1.5;color:{INK_SOFT};">Prices include VAT{f" (VAT of {_money(vat)} in the item prices)" if vat else ""}. Paid by PayPal once your order is confirmed.</td></tr>
@@ -359,7 +366,7 @@ PayPal is holding {_money(order.total)} for this order. We only take it once you
 ORDER SUMMARY
 {_items_text(order)}
   Subtotal  {_money(order.subtotal)}
-  {delivery_row[0]}  {delivery_row[1]}
+{discount_text}  {delivery_row[0]}  {delivery_row[1]}
   Total  {_money(order.total)}
 Prices include VAT{f" (VAT of {_money(vat)} in the item prices)" if vat else ""}.
 

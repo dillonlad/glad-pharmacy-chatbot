@@ -79,6 +79,7 @@ def search_orders(db_session: Session, page: int, search: str = "") -> dict:
 _DETAILS = (
     selectinload(Orders.items).joinedload(OrderItems.product).selectinload(Products.images),
     selectinload(Orders.events),
+    selectinload(Orders.coupons),
 )
 
 
@@ -151,13 +152,17 @@ TAKEN = (
 
 
 def order_out(order: Orders) -> dict:
-    """An order as the dashboard shows it. Its items, products, images and events must be loaded."""
+    """An order as the dashboard shows it. Its items, products, images, events and coupons must be loaded."""
     held_from = next((event.created for event in order.events if event.status == OrderStatus.AUTHORISED), None)
     return {
         **{field: getattr(order, field) for field in (
             "id", "name", "email", "phone", "status", "fulfilment", "delivery_service", "branch", "tracking_number",
             "requires_approval", "approved_at", "subtotal", "discount", "delivery_charge", "total", "created",
         )},
+        "coupons": [
+            {"code": c.code, "discount_percent": c.discount_percent, "discount_amount": c.discount_amount}
+            for c in order.coupons
+        ],
         "amount_taken": charge_for(order).total if order.status in TAKEN else None,
         "paypal_reference": order.paypal_capture_id or order.paypal_authorization_id,
         "hold_expires": held_from + HOLD if held_from and order.status == OrderStatus.AUTHORISED else None,

@@ -1,8 +1,8 @@
 import datetime
 import decimal
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
 
 from database.models import (
     Branch,
@@ -166,6 +166,12 @@ class CheckoutLineIn(BaseModel):
     questionnaire: Optional[QuestionnaireIn] = None
 
 
+# What the customer typed. Any text is allowed: a code that can't exist just isn't found.
+CouponCode = Annotated[
+    str, BeforeValidator(lambda v: v.strip().upper() if isinstance(v, str) else v), Field(min_length=1, max_length=50)
+]
+
+
 class CheckoutIn(BaseModel):
     """
     POST /website/checkout/order. Prices are never sent: the API works them out from the catalogue.
@@ -183,6 +189,7 @@ class CheckoutIn(BaseModel):
     delivery_service: Optional[DeliveryService] = None
     billing_address: AddressIn
     items: list[CheckoutLineIn] = Field(min_length=1, max_length=MAX_LINES)
+    coupon_code: Optional[CouponCode] = None
 
     @field_validator("name", "phone", mode="before")
     @classmethod
@@ -223,6 +230,8 @@ class CheckoutOrderOut(BaseModel):
     status: OrderStatus
     items: list[CheckoutLineOut]
     subtotal: decimal.Decimal
+    discount: decimal.Decimal  # what the coupon takes off the subtotal; 0 without one
+    coupon_code: Optional[str]
     delivery_charge: decimal.Decimal
     total: decimal.Decimal
     requires_approval: bool
@@ -248,16 +257,8 @@ class AuthorizeOut(BaseModel):
     created: datetime.datetime
 
 
-class DeliveryQuoteIn(BaseModel):
-    """A basket and delivery postcode, to show the delivery charge before ordering."""
-
-    postcode: str = Field(pattern=UK_POSTCODE_PATTERN)
+class BasketIn(BaseModel):
     items: list[CheckoutLineIn] = Field(min_length=1, max_length=MAX_LINES)
-
-    @field_validator("postcode", mode="before")
-    @classmethod
-    def tidy_postcode(cls, value):
-        return AddressIn.tidy_postcode(value)
 
     @model_validator(mode="after")
     def unique_items(self):
@@ -265,6 +266,40 @@ class DeliveryQuoteIn(BaseModel):
         if len(ids) != len(set(ids)):
             raise ValueError("Each product should appear once, with its quantity.")
         return self
+
+
+class DeliveryQuoteIn(BasketIn):
+    """A basket and delivery postcode, to show the delivery charge before ordering."""
+
+    postcode: str = Field(pattern=UK_POSTCODE_PATTERN)
+
+    @field_validator("postcode", mode="before")
+    @classmethod
+    def tidy_postcode(cls, value):
+        return AddressIn.tidy_postcode(value)
+
+
+class CouponCheckIn(BasketIn):
+    """A basket and the coupon code the customer typed, to show what it takes off before ordering."""
+
+    code: CouponCode
+    # Leave it out if they haven't given it yet: whether they've used the coupon is checked when they order.
+    email: Optional[str] = Field(default=None, max_length=254, pattern=EMAIL_PATTERN)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def tidy_email(cls, value):
+        return (value.strip().lower() or None) if isinstance(value, str) else value
+
+
+class CouponCheckOut(BaseModel):
+    """A coupon they can use. The discount is off the items, not the delivery."""
+
+    code: str
+    discount_percent: decimal.Decimal
+    one_per_customer: bool
+    subtotal: decimal.Decimal
+    discount: decimal.Decimal
 
 
 class DeliveryOptionOut(BaseModel):

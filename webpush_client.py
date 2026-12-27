@@ -1,12 +1,16 @@
 from pydantic_settings import BaseSettings
 import json
-import traceback
-from pywebpush import webpush
-from sqlalchemy import select
+from logging import getLogger
+from urllib.parse import urlparse
+
+from pywebpush import WebPushException, webpush
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from database import fetch_all
 from database.models import DashboardSites, DashboardSubscriptions, DashboardUsersV2, DashboardUserSitesV2
+
+GONE = (404, 410)  # what a push service answers when the device has unsubscribed
 
 
 class WebpushSettings(BaseSettings):
@@ -25,6 +29,7 @@ class WebpushClient:
     def __init__(self, db_session: Session):
         self._db_session = db_session
         self._settings = WebpushSettings()
+        self._logger = getLogger("fastapi")
 
     def send_push(self, title, body, uri, sites=[], alert=None, tag=None):
         """
@@ -44,11 +49,19 @@ class WebpushClient:
             .distinct()  # someone in both "all" and a branch is only notified once per device
         )
         all_subs = fetch_all(self._db_session, stmt)
-
+        data = json.dumps({
+            "title": title,
+            "body": body,
+            "icon": "/notification.png",
+            "url": uri,
+            "alert": alert,
+            "tag": tag or alert,
+        })
 
         for sub in all_subs:
+            service = urlparse(sub["endpoint"]).netloc  # Google's for Chrome, Microsoft's for Edge
             try:
-                resp = webpush(
+                webpush(
                     subscription_info={
                         "endpoint": sub["endpoint"],
                         "keys": {
@@ -56,19 +69,31 @@ class WebpushClient:
                             "auth": sub["auth"]
                         }
                     },
-                    data=json.dumps({
-                        "title": title, 
-                        "body": body,
-                        "icon": "/notification.png",
-                        "url": uri,
-                        "alert": alert,
-                        "tag": tag or alert,
-                        }),
+                    data=data,
                     vapid_private_key=self._settings.private_key,
-                    vapid_claims=self._settings.vapid_claims,
+                    # A copy each time: webpush writes the service it's for into it, and another service refuses that.
+                    vapid_claims=dict(self._settings.vapid_claims),
                     timeout=10,
                 )
+            except WebPushException as error:
+                status = getattr(error.response, "status_code", None)
+                if status in GONE:
+                    self._forget(sub["endpoint"])
+                else:
+                    self._logger.error("Push to %s refused: %s", service, status or type(error).__name__)
+            except Exception as error:
+                self._logger.error("Push to %s failed: %s", service, type(error).__name__)
 
-                print(resp.text)
-            except:
-                print(traceback.format_exc())
+    def _forget(self, endpoint):
+        """
+        Removes a device that's turned notifications off or been reset. It signs up again if the dashboard's opened
+        there with notifications on.
+        """
+
+        try:
+            self._db_session.execute(delete(DashboardSubscriptions).where(DashboardSubscriptions.endpoint == endpoint))
+            self._db_session.commit()
+            self._logger.info("Removed a device that no longer takes notifications")
+        except Exception as error:
+            self._db_session.rollback()
+            self._logger.error("Couldn't remove a device: %s", type(error).__name__)

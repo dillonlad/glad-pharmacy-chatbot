@@ -23,6 +23,7 @@ from routers.products.api_router import router as products_router
 from routers.metrics.api_router import router as metrics_router
 from routers.check_ins.api_router import router as check_ins_router
 from routers.kpis.api_router import router as kpis_router
+from routers.coupons.api_router import router as coupons_router
 from routers.website.api_router import router as website_router
 
 
@@ -99,6 +100,7 @@ def create_app(logger: Logger = None) -> FastAPI:
     app.include_router(calendar_router)
     app.include_router(passport_router)
     app.include_router(products_router)
+    app.include_router(coupons_router)
     app.include_router(metrics_router)
     app.include_router(check_ins_router)
     app.include_router(kpis_router)

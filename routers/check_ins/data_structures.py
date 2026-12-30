@@ -13,6 +13,7 @@ class CheckInOut(BaseModel):
     branch: str  # lowdham | calverton
     collection_id: Optional[int] = None  # the prescription collection they came for, if we found it: show one, not both
     checked_in: datetime.datetime  # UTC
+    sent_by_doctor: bool = False  # they said their doctor sent them today, so the prescription may not have reached us yet
 
 
 class CheckInsOut(BaseModel):

@@ -252,6 +252,7 @@ class CheckInIn(SpamCheckFields):
     key: str = Field(max_length=200)  # from the QR code in the shop. Never stored.
     name: str = Field(min_length=1, max_length=100)
     postcode: Optional[str] = Field(default=None, pattern=UK_POSTCODE_PATTERN)
+    sent_by_doctor: bool = False  # their doctor sent them today
 
     @field_validator("name", mode="before")
     @classmethod

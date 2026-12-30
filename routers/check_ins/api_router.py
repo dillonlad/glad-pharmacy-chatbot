@@ -44,6 +44,7 @@ def _list(db_session: Session, branch: Optional[str] = None) -> dict:
                 "branch": row.branch_name.value,
                 "collection_id": row.collection_id,
                 "checked_in": row.timestamp,
+                "sent_by_doctor": row.sent_by_doctor,
             }
             for row in db_session.scalars(waiting)
         ],

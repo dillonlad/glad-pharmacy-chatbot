@@ -229,8 +229,8 @@ async def check_in(
 ):
     """
     Receives someone telling us they're in the shop (site_name) and stores it in check_ins, linked to their
-    prescription collection if we find it. Checking in again for the same collection changes nothing,
-    unless they'd been served, which puts them back on the waiting list. Staff at the branch are alerted.
+    prescription collection if we find it. Checking in again for the same collection changes nothing, except to
+    note that their doctor sent them, unless they'd been served, which puts them back on the waiting list. Staff at the branch are alerted.
     The answer never says whether a collection was found, as anyone could ask. Likely spam is dropped without saving.
     403 if the key isn't the one in the shop's QR code.
     """
@@ -246,6 +246,7 @@ async def check_in(
         postcode=params.postcode,
         branch_name=site_name,
         collection_id=collection_id,
+        sent_by_doctor=params.sent_by_doctor,
     ))
     try:
         db_session.commit()
@@ -257,8 +258,11 @@ async def check_in(
         returned = db_session.execute(
             update(CheckIns)
             .where(CheckIns.collection_id == collection_id, CheckIns.checkout_timestamp.is_not(None))
-            .values(checkout_timestamp=None, timestamp=func.now())
+            .values(checkout_timestamp=None, timestamp=func.now(), sent_by_doctor=params.sent_by_doctor)
         )
+        if params.sent_by_doctor:
+            # Still waiting, and they hadn't told us this the first time.
+            db_session.execute(update(CheckIns).where(CheckIns.collection_id == collection_id).values(sent_by_doctor=True))
         db_session.commit()
         if returned.rowcount == 0:
             return StatusOut(status="ok")

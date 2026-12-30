@@ -753,11 +753,13 @@ class PrescriptionCollections(Base):
 class CheckIns(Base):
     """
     People who've told us on the website that they're in the shop. Added by hand, not generated; created by
-    migrations/2026-12-23_create_check_ins.sql. Holds names and postcodes, like PrescriptionCollections.
+    migrations/2026-12-23_create_check_ins.sql, then 2026-12-29_check_ins_sent_by_doctor.sql. Holds names and
+    postcodes, like PrescriptionCollections.
 
     collection_id is the prescription collection they came for, when we could find it. Each collection has at
     most one check-in. timestamp is when they checked in and checkout_timestamp when they'd been served, both in
-    UTC; checkout_timestamp is null while they're waiting.
+    UTC; checkout_timestamp is null while they're waiting. sent_by_doctor is whether they said their doctor had
+    sent them that day.
     """
 
     __tablename__ = 'check_ins'
@@ -778,6 +780,7 @@ class CheckIns(Base):
     collection_id: Mapped[Optional[int]] = mapped_column(Integer)
     timestamp: Mapped[datetime.datetime] = mapped_column(TIMESTAMP, server_default=text('CURRENT_TIMESTAMP'))
     checkout_timestamp: Mapped[Optional[datetime.datetime]] = mapped_column(TIMESTAMP)
+    sent_by_doctor: Mapped[bool] = mapped_column(Boolean, server_default=text('0'))
 
 
 class CashSheets(Base):
